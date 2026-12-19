@@ -12,3 +12,7 @@ node_modules/
 # root on every scan (it now runs with --no-txt). Root-level .txt only.
 /*.txt
 !/robots.txt
+
+# wrangler's local secrets file — never commit it (this repo is public)
+.dev.vars
+.dev.vars.*

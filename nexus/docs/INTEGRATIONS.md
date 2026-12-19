@@ -120,30 +120,44 @@ best-effort, and how to configure each.
   for 5,000/hour.
 - Authorized use only.
 
-## Public demo topology (stable, 2026-09-23)
+## Public demo topology (updated 2026-12-20)
 
-- **Search is private (2026-12-19).** Every non-GET under `/api` from a caller
-  that is neither bearing a valid token nor a trusted local connection answers
-  401 (`search_private` / `read_only`); GETs stay open so a public instance can
-  still show a curated case. To let people *search* a public instance, set
-  `NEXUS_TOKEN` on it and give them the token (Settings → nexus_token) — or
+- **Search is private (2026-12-19).** On an instance without `NEXUS_TOKEN`,
+  every non-GET under `/api` from a caller that is not a trusted local
+  connection answers 401 (`search_private` / `read_only`) while GETs stay open.
+  On an instance *with* `NEXUS_TOKEN`, every route but `/api/health` needs it
+  (`Authorization: Bearer`), viewing included — a token there makes the
+  instance key-holder-only. Give people the token (Settings → nexus_token) — or
   set `NEXUS_PUBLIC_SEARCH=1` to deliberately opt out.
 - **https://nexus.qalarc.com** — workbench UI, Cloudflare Pages project
-  `nexus` (deploys via `wrangler pages deploy nexus/webui/dist` with
-  `CLOUDFLARE_API_TOKEN` from qalarc.ai/.dev.vars).
-- **https://nexus-api.qalarc.com** — public sandbox API (:8802) via the
-  **named tunnel `nexus`** (`cloudflared-nexus.service`, run token in
+  `nexus` (direct upload, production = branch `main`):
+  `wrangler pages deploy <dir> --project-name nexus --branch main`, where
+  `<dir>` is a copy of `nexus/webui/dist` in a folder with no `wrangler.toml`
+  (the repo root's names a different project); `CLOUDFLARE_API_TOKEN` from
+  qalarc.ai/.dev.vars. The two tunnel hosts below serve `nexus/webui/dist`
+  from the main checkout themselves — a Pages deploy does not update them.
+- **https://osint.qalarc.com** — the hub's public page: Pages project
+  `qalarc-osint`, GitHub-connected (`qalarc/osint-hub`, production = `main`,
+  no build command, output `frontend/`, the lite API from `functions/`). Its
+  search is private: the project secret `OSINT_ACCESS_KEY` is the key
+  (`Authorization: Bearer`); without it `/api/lite/*` answers 401.
+- **https://nexus-api.qalarc.com** — sandbox API (:8802) via the **named
+  tunnel `nexus`** (`cloudflared-nexus.service`, run token in
   `~/.config/cloudflared/nexus.env` 0600; ingress managed remotely via the
-  `CLOUDFLARE_TUNNEL_TOKEN` API token). Fresh `demo.db`, NO operator secrets
-  (`JEV_API_KEY=sentinel` defeats the ~/.secrets fallback — triage runs
-  heuristic until a visitor brings their own Jev key in Settings, which
-  lands in the demo overlay and flips jev up).
+  `CLOUDFLARE_TUNNEL_TOKEN` API token). `NEXUS_TOKEN` comes from
+  `~/.config/nexus/demo-env` and is the *same key* as the hub's
+  `OSINT_ACCESS_KEY`, so the hub's **Open in NEXUS** signs the new tab in with
+  the key the analyst already entered. NO operator secrets (`JEV_API_KEY=
+  sentinel` defeats the ~/.secrets fallback — triage runs heuristic until a
+  visitor brings their own Jev key in Settings, which lands in the demo
+  overlay and flips jev up). Key holders can read every case on the sandbox,
+  including each other's — it is a shared space, not a private one.
 - **https://workbench.qalarc.com** — private instance (:8801) on the same
   tunnel; bearer-token gated (`NEXUS_TOKEN` in `~/.config/nexus/env`).
 - `qalarc.ai/projects/nexus/demo-endpoint.json` pins the sandbox URL; the
-  landing page reads it at load and auto-connects. (Quick-tunnel watcher
-  retired 2026-09-23 — re-enable `nexus-demo-watch.service` only if the
-  named tunnel is gone.)
+  landing page reads it at load and auto-connects — and now needs the key.
+  (Quick-tunnel watcher retired 2026-09-23 — re-enable `nexus-demo-watch.service`
+  only if the named tunnel is gone.)
 
 ## archon (`archon`)
 
