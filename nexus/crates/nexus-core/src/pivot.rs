@@ -68,6 +68,27 @@ pub fn suggest_pivots(g: &Graph, entity_id: &str, connectors: &[&str]) -> Vec<Pi
         _ => {}
     }
 
+    // the ordered pathways — the front-door actions on people and handles
+    match entity.etype {
+        EType::Person if has("hub") => push(
+            "investigate",
+            0.95,
+            "person entity — the ordered pathway: anchors → name search → handle sweep → profile \
+             enrichment → identity scoring → pivots".into(),
+        ),
+        EType::Username if has("hub") => push(
+            "link_names",
+            0.88,
+            "username entity — pull the name behind the handle, then investigate that person".into(),
+        ),
+        EType::Email if has("hub") => push(
+            "email_waterfall",
+            0.84,
+            "email entity — registrations → profiles → handles, each scored for identity".into(),
+        ),
+        _ => {}
+    }
+
     // flowsint enrichers
     match entity.etype {
         EType::Domain if has("flowsint") => push(
@@ -157,8 +178,10 @@ mod tests {
         let pivots = suggest_pivots(&g, &u.id, &["hub", "flowsint", "archon"]);
         assert_eq!(pivots[0].action, "hub_scan:username");
         assert!((pivots[0].priority - 1.0).abs() < 1e-9, "0.9 + 0.1 zero-evidence boost, got {}", pivots[0].priority);
-        assert_eq!(pivots[1].action, "archon_ground");
-        assert!((pivots[1].priority - 0.6).abs() < 1e-9, "archon stays at base 0.6 (boost goes to best only), got {}", pivots[1].priority);
+        // the handle-first pathway sits right under the scan
+        assert_eq!(pivots[1].action, "link_names");
+        assert_eq!(pivots[2].action, "archon_ground");
+        assert!((pivots[2].priority - 0.6).abs() < 1e-9, "archon stays at base 0.6 (boost goes to best only), got {}", pivots[2].priority);
         // username gets no flowsint action
         assert!(pivots.iter().all(|p| !p.action.starts_with("flowsint")));
 
@@ -181,7 +204,8 @@ mod tests {
             .unwrap();
         let g2 = Graph { nodes: vec![pinned.clone()], edges: vec![] };
         let pivots = suggest_pivots(&g2, &pinned.id, &["hub"]);
-        assert_eq!(pivots.len(), 1);
+        assert_eq!(pivots.len(), 2, "scan + email waterfall: {pivots:?}");
+        assert_eq!(pivots[0].action, "hub_scan:email");
         assert!((pivots[0].priority - 1.0).abs() < 1e-9, "0.85 + 0.1 + 0.15 clamped to 1.0, got {}", pivots[0].priority);
 
         // relations present → no isolation boost; connected email stays 0.85
@@ -200,13 +224,24 @@ mod tests {
         let g3 = Graph { nodes: vec![pinned.clone(), u.clone()], edges: vec![r] };
         // pinned+connected: 0.85 + 0.15 pinned, NO isolation boost
         let pivots = suggest_pivots(&g3, &pinned.id, &["hub"]);
+        assert_eq!(pivots.len(), 2, "scan + email waterfall: {pivots:?}");
         assert!((pivots[0].priority - 1.0).abs() < 1e-9, "pinned connected → 0.85+0.15, got {}", pivots[0].priority);
         // unpinned but connected username: exactly 0.9 (no isolation boost)
         let pivots = suggest_pivots(&g3, &u.id, &["hub"]);
         assert!((pivots[0].priority - 0.9).abs() < 1e-9, "connected → no boost, got {}", pivots[0].priority);
 
+        // a person gets the ordered pathway, not a scan
+        let person = store
+            .add_entity(&case.id, NewEntity::new(EType::Person, "Alice Example"))
+            .unwrap()
+            .entity;
+        let g4 = Graph { nodes: vec![person.clone()], edges: vec![] };
+        let pivots = suggest_pivots(&g4, &person.id, &["hub"]);
+        assert_eq!(pivots.len(), 1, "{pivots:?}");
+        assert_eq!(pivots[0].action, "investigate");
+
         // unknown entity → no suggestions
-        assert!(suggest_pivots(&g3, "e_ghost", &["hub"]).is_empty());
+        assert!(suggest_pivots(&g4, "e_ghost", &["hub"]).is_empty());
     }
 
     #[test]

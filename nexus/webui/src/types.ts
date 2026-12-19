@@ -188,3 +188,11 @@ export interface BusEvent {
   task_id?: string | null;
   [k: string]: unknown;
 }
+
+export interface IdentitySignal { signal: string; weight: number }
+export interface IdentityRanked { entity_id: string; label: string; score: number; verdict: string; signals?: IdentitySignal[] }
+export interface IdentityResult {
+  person: { id: string; label: string };
+  email?: string | null;
+  ranked: IdentityRanked[];
+}

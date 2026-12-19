@@ -21,6 +21,18 @@ pub struct ConnectorCfg {
     pub jev_api_key: Option<String>,
     #[serde(default)]
     pub laya_log: Option<PathBuf>,
+    #[serde(default)]
+    pub glm_api_key: Option<String>,
+    #[serde(default)]
+    pub glm_api_base: String,
+    #[serde(default)]
+    pub glm_model: String,
+    #[serde(default)]
+    pub glm_local_model: String,
+    #[serde(default)]
+    pub glm_reasoning_effort: String,
+    #[serde(default)]
+    pub hibp_api_key: Option<String>,
 }
 
 impl ConnectorCfg {
@@ -49,6 +61,12 @@ impl ConnectorCfg {
                 .or_else(read_typesafe_env_key),
             laya_log: env_path("NEXUS_LAYA_LOG")
                 .or_else(|| Some(data_dir.join("laya-decisions.jsonl"))),
+            glm_api_key: env_opt("GLM_API_KEY"),
+            glm_api_base: env_or("GLM_API_BASE", "https://api.z.ai/api/coding/paas/v4"),
+            glm_model: env_or("GLM_MODEL", "glm-5.3-flash"),
+            glm_local_model: env_or("GLM_LOCAL_MODEL", "qwen2.5-coder:32b"),
+            glm_reasoning_effort: env_or("GLM_REASONING_EFFORT", "high"),
+            hibp_api_key: env_opt("HIBP_API_KEY"),
         }
     }
 
@@ -65,6 +83,11 @@ impl ConnectorCfg {
             "jev_url": self.jev_url,
             "jev_api_key": self.jev_api_key.is_some(),
             "laya_log": self.laya_log,
+            "glm_api_key": self.glm_api_key.is_some(),
+            "glm_api_base": self.glm_api_base,
+            "glm_model": self.glm_model,
+            "glm_reasoning_effort": self.glm_reasoning_effort,
+            "hibp_api_key": self.hibp_api_key.is_some(),
         })
     }
 }

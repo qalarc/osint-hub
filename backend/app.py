@@ -19,6 +19,8 @@ from fastapi.responses import JSONResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
+import calibrate
+import hits
 import jobs
 import tools
 
@@ -108,8 +110,13 @@ def scan(req: ScanRequest, request: Request):
             raise HTTPException(
                 400, "provide at least one of: username, phone, email, image URL"
             )
+        # a subject name rides along as context — it names the person when the
+        # case is handed to NEXUS; nothing is scanned for it here
+        name = str(req.value.get("name") or "").strip()
+        if name:
+            clean["name"] = name[:120]
         value: str | dict = clean
-        kinds_present = set(clean)
+        kinds_present = {k for k in clean if k != "name"}
     else:
         if not isinstance(req.value, str):
             raise HTTPException(400, "value must be a string for this scan type")
@@ -196,6 +203,19 @@ def grade_job_endpoint(job_id: str):
     if job.status not in ("done", "error"):
         raise HTTPException(409, "job still running — grade after completion")
     return grader.grade_job(job)
+
+
+@app.get("/api/soft-sites", dependencies=[Depends(require_auth)])
+def soft_sites():
+    """Sites that answer "found" for any username (seed + latest control probes)."""
+    return calibrate.status()
+
+
+@app.post("/api/calibrate", status_code=202, dependencies=[Depends(require_auth)])
+def calibrate_now():
+    """Queue a soft-404 control probe (random handle through the username tools)."""
+    started = calibrate.maybe_run_force(manager)
+    return {**calibrate.status(), "started": started}
 
 
 # frontend (served same-origin so the page works with no API base config)

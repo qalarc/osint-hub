@@ -7,6 +7,8 @@
 pub mod bus;
 pub mod config;
 pub mod connectors;
+pub mod coverage;
+pub mod monitors;
 pub mod error;
 pub mod routes;
 pub mod state;

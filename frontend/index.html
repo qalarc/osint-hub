@@ -554,6 +554,47 @@ select{appearance:none;background-image:none}
 .ev-http.bad{color:var(--laser);border-color:rgba(255,59,47,.4)}
 .ev-http.mid{color:var(--red-bright)}
 
+/* ranking — tier chip on each evidence row, dimmed soft-404 rows */
+.ev-tier{
+  font:600 9.5px/1 var(--mono);flex:none;text-transform:uppercase;letter-spacing:.06em;
+  border:1px solid var(--line-2);border-radius:4px;padding:3px 6px;color:var(--muted);
+}
+.ev-tier.tier-verified{color:var(--ink);border-color:#8f3a4a;background:rgba(217,74,61,.18)}
+.ev-tier.tier-likely{color:#f0b9a8;border-color:var(--maroon)}
+.ev-tier.tier-single{color:var(--ink-2)}
+.ev-tier.tier-weak{border-style:dashed}
+.ev.ev-filtered{opacity:.5;border-style:dashed}
+.ev.ev-gone{opacity:.6;border-style:dashed}
+.ev.ev-filtered::before{border-color:var(--line-2);box-shadow:none}
+
+/* ranked findings — the panel the hub puts first: cross-tool merged, tiered */
+.rank{margin-bottom:18px;padding:18px 20px}
+.rank-head{display:flex;align-items:baseline;justify-content:space-between;gap:12px;flex-wrap:wrap;margin-bottom:12px}
+.rank-head h3{margin:0;font:600 15px/1.3 var(--display);letter-spacing:.02em;text-transform:uppercase}
+.rank-sum{font:400 12px/1.4 var(--mono);color:var(--muted)}
+.rank-list{list-style:none;margin:0;padding:0;display:grid;gap:8px}
+.rank-item{
+  display:flex;align-items:center;gap:10px;min-width:0;
+  border:1px solid var(--line-2);border-left-width:3px;border-radius:6px;
+  background:var(--surface-2);padding:8px 11px;
+}
+.rank-item.tier-verified{border-left-color:var(--red-bright)}
+.rank-item.tier-likely{border-left-color:var(--maroon)}
+.rank-item.tier-weak{opacity:.85}
+.rank-subject,.rank-site,.rank-handle{flex:none;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.rank-subject{font:600 11px/1.3 var(--mono);color:var(--muted);max-width:20%}
+.rank-site{font:600 13px/1.3 var(--mono);color:var(--red-bright);max-width:28%}
+.rank-handle{font:400 12px/1.3 var(--mono);color:var(--ink-2);max-width:20%}
+.rank-tools,.rank-why{font:400 11px/1.3 var(--mono);color:var(--muted);flex:none;max-width:16%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.rank-why{font-family:var(--sans);flex:1;max-width:none;min-width:0}
+.rank-item a{font:400 11px/1.3 var(--mono);color:var(--muted);text-decoration:none;flex:none}
+.rank-item a:hover{color:var(--red-bright);text-decoration:underline;text-underline-offset:3px}
+.rank-filtered{margin-top:10px}
+.rank-filtered summary{cursor:pointer;font:400 12px/1.4 var(--mono);color:var(--muted)}
+.rank-filtered .rank-list{margin-top:8px}
+.rank-empty{font:400 12.5px/1.5 var(--sans);color:var(--muted);margin:0}
+.rank-note{font:400 12px/1.5 var(--sans);color:var(--muted);margin:0 0 12px;padding:8px 12px;border-left:2px solid var(--maroon);background:rgba(217,74,61,.05)}
+
 /* dossier fact table (phoneinfoga info, non-pivot rows) */
 .facts{border:1px solid var(--line);border-radius:8px;overflow:hidden}
 .facts-cap{
@@ -747,7 +788,7 @@ dialog::backdrop{background:rgba(10,6,8,.62);-webkit-backdrop-filter:blur(3px);b
       <span class="wordmark">qalarc <span class="sep">·</span> <span class="sub">OSINT Hub</span></span>
     </div>
     <div class="top-actions">
-      <a href="https://nexus.qalarc.com/" target="_blank" rel="noopener" class="pill" style="text-decoration:none" title="NEXUS — graph investigation workbench (cases, sweeps, stories)">
+      <a href="https://nexus.qalarc.com/" id="nexusLink" target="_blank" rel="noopener" class="pill" style="text-decoration:none" title="NEXUS — graph investigation workbench: every account becomes a node, every link an edge">
         🕸️ NEXUS
       </a>
       <button id="apiPill" class="pill pill-checking" type="button" title="API status — click to open Settings">
@@ -810,6 +851,12 @@ dialog::backdrop{background:rgba(10,6,8,.62);-webkit-backdrop-filter:blur(3px);b
           </div>
 
           <div class="field">
+            <label for="caseName">Subject name <span class="muted small">(optional)</span></label>
+            <input id="caseName" type="text" placeholder="Full name — ties the accounts to one person in NEXUS" autocomplete="off" spellcheck="false">
+            <p class="micro">Nothing is scanned for a name here. It travels with the case: NEXUS links every account to this person, and a name on its own goes straight to NEXUS, which derives handles from it and sweeps them.</p>
+          </div>
+
+          <div class="field">
             <label for="caseUsername">Username</label>
             <input id="caseUsername" type="text" placeholder="@username or plain" autocomplete="off" autocapitalize="off" spellcheck="false">
           </div>
@@ -851,6 +898,9 @@ dialog::backdrop{background:rgba(10,6,8,.62);-webkit-backdrop-filter:blur(3px);b
             </div>
             <button id="caseScan" class="btn btn-primary" type="button" style="margin-bottom:0">
               <span class="spinner" aria-hidden="true"></span><span class="btn-label">Open case</span>
+            </button>
+            <button id="caseNexus" class="btn btn-ghost" type="button" style="margin-bottom:0" title="Skip the hub scan — send this subject to NEXUS (graph workbench): it derives handles from the name, sweeps them and draws the connections">
+              → Open in NEXUS
             </button>
           </div>
         </div>
@@ -990,6 +1040,9 @@ dialog::backdrop{background:rgba(10,6,8,.62);-webkit-backdrop-filter:blur(3px);b
           </label>
           <button id="exportJson" class="btn btn-ghost btn-xs" type="button" disabled>JSON</button>
           <button id="exportMd" class="btn btn-ghost btn-xs" type="button" disabled>Case report · MD</button>
+          <button id="nexusSend" class="btn btn-primary btn-xs" type="button" disabled title="Send this case to NEXUS — the graph workbench. Profiles land as one node per account, linked to the subject; it then pulls the name behind the handles (or the handles behind the name) and draws the connections.">
+            → Open in NEXUS
+          </button>
         </div>
       </div>
 
@@ -1026,9 +1079,24 @@ dialog::backdrop{background:rgba(10,6,8,.62);-webkit-backdrop-filter:blur(3px);b
     <p class="micro">Leave empty to use the same origin this page is served from. Stored locally as <code class="mono">osint_api_base</code>.</p>
   </div>
   <div class="field">
-    <label for="settingsToken">Bearer token</label>
-    <input id="settingsToken" type="password" placeholder="optional" autocomplete="off">
-    <p class="micro">Sent as <code class="mono">Authorization: Bearer …</code> on every request. When set, live event streaming is unavailable (EventSource cannot send headers) and the log falls back to 1.5 s polling.</p>
+    <label for="settingsToken">Access key / bearer token</label>
+    <input id="settingsToken" type="password" placeholder="required when search is private" autocomplete="off">
+    <p class="micro">Sent as <code class="mono">Authorization: Bearer …</code> on every request. Search is not public: a locked deployment answers <code class="mono">401 search_private</code> until this is set. When set, live event streaming is unavailable (EventSource cannot send headers) and the log falls back to 1.5 s polling.</p>
+  </div>
+  <div class="field">
+    <label for="settingsNexus">NEXUS workbench URL</label>
+    <input id="settingsNexus" type="text" placeholder="https://nexus.qalarc.com" autocomplete="off" spellcheck="false">
+    <p class="micro">Where <b>Open in NEXUS</b> lands after it creates the case.</p>
+  </div>
+  <div class="field">
+    <label for="settingsNexusApi">NEXUS API URL</label>
+    <input id="settingsNexusApi" type="text" placeholder="https://nexus-api.qalarc.com" autocomplete="off" spellcheck="false">
+    <p class="micro">Leave empty for the default. Self-hosted on one box: set both to the NEXUS server's address.</p>
+  </div>
+  <div class="field">
+    <label for="settingsNexusToken">NEXUS access token</label>
+    <input id="settingsNexusToken" type="password" placeholder="only if that NEXUS requires one" autocomplete="off">
+    <p class="micro">Forwarded with the handoff so the new NEXUS tab is signed in.</p>
   </div>
   <div class="modal-actions">
     <button id="settingsClose" class="btn btn-ghost" type="button">Close</button>
@@ -1065,7 +1133,23 @@ const LS_BASE   = 'osint_api_base';
 const LS_TOKEN  = 'osint_token';
 const LS_LAST   = 'osint_last_job';
 const LS_DATING = 'osint_dating_only';
+const LS_NEXUS       = 'osint_nexus_url';
+const LS_NEXUS_API   = 'osint_nexus_api';
+const LS_NEXUS_TOKEN = 'osint_nexus_token';
 const SS_CASE   = 'osint_case_no';
+
+const DEFAULT_NEXUS = 'https://nexus.qalarc.com';
+
+/* Ranking tiers, strongest first (mirrors backend/hits.py). These grade
+   EXISTENCE — whether an account with this handle is really there. Whether
+   it is the same person is what NEXUS scores. */
+const TIER_ORDER = ['verified', 'likely', 'single', 'weak'];
+const TIER_LABEL = {
+  verified: 'found by 2+ tools', likely: 'likely', single: 'one source',
+  weak: 'unreliable', filtered: 'soft-404'
+};
+/* The hub's own fetch of a hit's page (backend hits.verify_hits). */
+const CHECK_LABEL = { confirmed: '✓ page live', up: 'page loads', gone: '404 — gone', blocked: 'blocked', error: 'unreached' };
 
 const TABS = ['case', 'dating', 'tools', 'stack', 'recent'];
 const QTYPES = ['username', 'phone', 'email', 'image'];
@@ -1163,7 +1247,9 @@ const state = {
   consolePaused: false,
   expanded: {},            /* per-tool-card expansion persistence (tool|qtype) */
   pollTimer: null,
-  es: null
+  es: null,
+  locked: null,             /* last 401 body from a private deployment, if any */
+  sending: false            /* a NEXUS handoff is in flight */
 };
 
 const consoleEl = $('#console');
@@ -1260,10 +1346,25 @@ async function api(path, opts) {
     const res = await fetch(base + path, Object.assign({}, opts, { headers: headers, signal: ctrl.signal }));
     let data = null;
     try { data = await res.json(); } catch (_) { /* non-JSON body */ }
+    if (res.status === 401 && data && (data.code === 'search_private' || data.code === 'search_unconfigured')) {
+      /* the deployment is locked (or has no key configured) — remember why */
+      state.locked = data;
+    }
     return { ok: res.ok, status: res.status, data: data };
   } finally {
     clearTimeout(timer);
   }
+}
+
+/* A 401 on a search route: say why once and take the analyst to Settings. */
+function lockedNotice(r) {
+  const code = r && r.data && r.data.code;
+  if (r && r.status === 401 && (code === 'search_private' || code === 'search_unconfigured')) {
+    toast(errText(r.data, 'Search is private on this deployment — add the access key in Settings.'), 'error', 9000);
+    openSettings();
+    return true;
+  }
+  return false;
 }
 
 function errText(data, fallback) {
@@ -1337,7 +1438,11 @@ function renderHealth() {
     pill.title = 'Checking API…';
   } else if (state.online) {
     pill.classList.add('pill-online');
-    if (state.mode === 'lite') {
+    const locked = !!state.health && state.health.search === 'key' && !getToken();
+    if (state.mode === 'lite' && locked) {
+      txt.textContent = 'LITE · key needed';
+      pill.title = 'Search is private on this deployment. Add the access key in Settings — viewing stays open without it.';
+    } else if (state.mode === 'lite') {
       txt.textContent = 'LITE · CLOUD';
       pill.title = 'Lite cloud mode — same-origin Cloudflare Pages Function (edge username checks + phone pivots). Click to open Settings.';
     } else {
@@ -1610,6 +1715,7 @@ async function postScan(body, origin, wanted) {
   }
 
   setScanning(false);
+  if (lockedNotice(res)) return;
   if (res.status === 400 || res.status === 401 || res.status === 429) {
     let m = errText(res.data, 'HTTP ' + res.status);
     if (res.status === 401) m = 'Unauthorized — set a token in Settings.';
@@ -1620,20 +1726,51 @@ async function postScan(body, origin, wanted) {
   }
 }
 
-/* 01 — CASE FILE: any combination of username / phone / email (≥1). */
+/* 01 — CASE FILE: any combination of name / username / phone / email / image
+   (≥1 identifier, or a name on its own — that goes straight to NEXUS). */
+function formValues() {
+  return {
+    name: $('#caseName') ? $('#caseName').value.trim().slice(0, 120) : '',
+    username: $('#caseUsername').value.replace(/^@+/, '').trim(),
+    phone: $('#casePhone').value.trim(),
+    email: $('#caseEmail').value.trim(),
+    image: $('#caseImage') ? $('#caseImage').value.trim() : ''
+  };
+}
+
+function hasIdentifier(f) {
+  return !!(f.username || f.phone || f.email || f.image);
+}
+
+/* A name with nothing else: NEXUS is the tool for that — it derives handles
+   from the name, sweeps them and draws who they belong to. */
+function nexusDirect() {
+  const f = formValues();
+  const subject = {};
+  if (f.name) subject.name = f.name;
+  if (f.username) subject.usernames = [f.username];
+  if (f.phone) subject.phones = [f.phone];
+  if (f.email) subject.emails = [f.email];
+  if (f.image) subject.images = [f.image];
+  if (!Object.keys(subject).length) {
+    toast('Enter a subject — a name, username, phone, email or image URL.', 'warn');
+    return;
+  }
+  sendToNexus(subject);
+}
+
 function startCase() {
-  if (state.mode === 'lite') return liteCase();
-  const un = $('#caseUsername').value.replace(/^@+/, '').trim();
-  const ph = $('#casePhone').value.trim();
-  const em = $('#caseEmail').value.trim();
-  const im = $('#caseImage').value.trim();
+  const f = formValues();
+  if (f.name && !hasIdentifier(f)) return nexusDirect();
+  if (state.mode === 'lite') return liteCase(f);
   const value = {};
-  if (un) value.username = un;
-  if (ph) value.phone = ph;
-  if (em) value.email = em;
-  if (im) value.image = im;
+  if (f.name) value.name = f.name;
+  if (f.username) value.username = f.username;
+  if (f.phone) value.phone = f.phone;
+  if (f.email) value.email = f.email;
+  if (f.image) value.image = f.image;
   if (!Object.keys(value).length) {
-    toast('Enter at least one subject — username, phone number, email or image URL.', 'warn');
+    toast('Enter at least one subject — a name, username, phone number, email or image URL.', 'warn');
     return;
   }
   const wanted = [];
@@ -1677,14 +1814,15 @@ function startDating() {
    through the exact same job pipeline (exhibits, dossier facts,
    pivots, exports, surveillance log).
 ============================================================ */
-async function liteCase() {
+async function liteCase(f) {
   if (state.running) { toast('A scan is already running — wait for it to finish.', 'warn'); return; }
   if (!state.online) { toast('Lite API unreachable — check your connection.', 'error'); return; }
+  f = f || formValues();
 
-  const un = $('#caseUsername').value.replace(/^@+/, '').trim();
-  const ph = $('#casePhone').value.trim();
-  const em = $('#caseEmail').value.trim();
-  const im = $('#caseImage') ? $('#caseImage').value.trim() : '';
+  const un = f.username;
+  const ph = f.phone;
+  const em = f.email;
+  const im = f.image;
 
   if (em && !un && !ph) {
     toast('Email checks need the full backend (holehe) — enter a username or phone number for a lite scan.', 'warn');
@@ -1709,6 +1847,7 @@ async function liteCase() {
   setScanning(true);
   const t0 = Math.floor(Date.now() / 1000);
   const value = {};
+  if (f.name) value.name = f.name;
   if (un) value.username = un;
   if (ph) value.phone = ph;
   const wanted = [];
@@ -1728,6 +1867,8 @@ async function liteCase() {
         logs.push({ tool: 'cloudcheck', qtype: 'username', text: 'done — ' + r.data.found.length + ' platform hit(s)' });
       } else if (r.status === 429) {
         toast('Lite cloud rate limit — 30 scans/hour per IP. Try again later.', 'warn');
+      } else if (lockedNotice(r)) {
+        /* deployment is locked — Settings opened, nothing to show */
       } else {
         results.push({
           tool: 'cloudcheck', qtype: 'username', qvalue: un, status: 'error',
@@ -1755,6 +1896,8 @@ async function liteCase() {
         logs.push({ tool: 'pivots', qtype: 'phone', text: 'done — ' + pivots + ' pivot link(s) + dossier facts' });
       } else if (r.status === 429) {
         toast('Lite cloud rate limit — 30 scans/hour per IP.', 'warn');
+      } else if (lockedNotice(r)) {
+        /* deployment is locked — Settings opened, nothing to show */
       } else {
         results.push({
           tool: 'pivots', qtype: 'phone', qvalue: ph, status: 'error',
@@ -1950,6 +2093,37 @@ function startLive(id) {
 function stopLive() {
   if (state.pollTimer) { clearInterval(state.pollTimer); state.pollTimer = null; }
   if (state.es) { try { state.es.close(); } catch (_) {} state.es = null; }
+  stopVerifyPoll();
+}
+
+/* Right after a scan closes the hub fetches the top hit pages itself (a 404
+   demotes the hit). Results are readable at once; this only refreshes them
+   once that check is in. */
+let verifyTimer = null;
+
+function stopVerifyPoll() {
+  if (verifyTimer) { clearInterval(verifyTimer); verifyTimer = null; }
+}
+
+function pollVerify() {
+  stopVerifyPoll();
+  const id = state.jobId;
+  const t0 = Date.now();
+  verifyTimer = setInterval(async () => {
+    if (!state.job || state.jobId !== id || Date.now() - t0 > 120000) { stopVerifyPoll(); return; }
+    try {
+      const r = await api('/api/jobs/' + encodeURIComponent(id));
+      if (state.jobId !== id) { stopVerifyPoll(); return; }
+      if (r.ok && r.data && r.data.verify && r.data.verify.state !== 'pending') {
+        stopVerifyPoll();
+        applyJobData({
+          hits: r.data.hits, results: r.data.results, verify: r.data.verify, log_tail: r.data.log_tail
+        }, { silent: true });
+      } else if (!r.ok) {
+        stopVerifyPoll();
+      }
+    } catch (_) { stopVerifyPoll(); }
+  }, 2000);
 }
 
 function startPolling(id) {
@@ -2081,16 +2255,24 @@ function concludeJob(silent) {
     if (state.job.status === 'error') {
       toast('Job ended with an error — check the log.', 'error');
     } else {
-      const n = (state.job.results || []).reduce((a, r) => {
-        const found = Array.isArray(r.found) ? r.found.length : 0;
-        return a + (r.found_count != null ? Math.max(r.found_count, found) : found);
-      }, 0);
-      toast('Case closed — ' + n + ' item(s) found.', 'success');
+      const hits = Array.isArray(state.job.hits) ? state.job.hits : [];
+      if (hits.length) {
+        const kept = hits.filter(h => h.tier !== 'filtered').length;
+        const soft = hits.length - kept;
+        toast('Case closed — ' + kept + ' account hit(s) ranked' + (soft ? ', ' + soft + ' soft-404 filtered' : '') + '.', 'success', 6000);
+      } else {
+        const n = (state.job.results || []).reduce((a, r) => {
+          const found = Array.isArray(r.found) ? r.found.length : 0;
+          return a + (r.found_count != null ? Math.max(r.found_count, found) : found);
+        }, 0);
+        toast('Case closed — ' + n + ' item(s) found.', 'success');
+      }
     }
   }
   renderJobHeader();
   renderJobTools();
   updateConsoleState();
+  if (state.job && state.job.verify && state.job.verify.state === 'pending') pollVerify();
 }
 
 /* ============================================================
@@ -2107,7 +2289,8 @@ function statusBadge(status) {
 
 function renderJobHeader() {
   const j = state.job;
-  $('#jobValue').textContent = (j && subjectLine(j)) || '…';
+  const name = j && j.value && typeof j.value === 'object' ? String(j.value.name || '').trim() : '';
+  $('#jobValue').textContent = ((name ? name + '  ·  ' : '') + (subjectLine(j) || '…')) || '…';
   const host = $('#jobStatus');
   host.textContent = '';
   host.appendChild(statusBadge(j ? j.status : 'queued'));
@@ -2117,6 +2300,7 @@ function renderJobHeader() {
   if (dating) $('#datingFilter').checked = !!state.datingOnly;
   $('#exportJson').disabled = !j;
   $('#exportMd').disabled = !j;
+  $('#nexusSend').disabled = !j || !isTerminal(j.status) || state.sending;
   updateElapsed();
   updateConsoleState();
 }
@@ -2132,9 +2316,140 @@ function renderJobTools() {
     return;
   }
   const results = (job && Array.isArray(job.results)) ? job.results : [];
+  /* the answer first: merged, tiered hits — then the per-tool exhibits */
+  if (job && isTerminal(job.status)) hostEl.appendChild(buildRanked(job));
   const grid = el('div', 'exhibits');
   cols.forEach((c, idx) => grid.appendChild(buildExhibitColumn(c, idx, job, results)));
   hostEl.appendChild(grid);
+}
+
+/* ============================================================
+   ranked findings — cross-tool merged hits, strongest tier first
+============================================================ */
+function tierRank(t) {
+  const i = TIER_ORDER.indexOf(t);
+  return i < 0 ? TIER_ORDER.length : i;
+}
+
+/* The server ranks full-mode jobs (backend/hits.py). A lite job has no
+   server-side ranking: every edge hit is exactly one source. */
+function jobHits(job) {
+  if (!job) return [];
+  if (Array.isArray(job.hits) && job.hits.length) return job.hits;
+  const out = [];
+  (Array.isArray(job.results) ? job.results : []).forEach(r => {
+    if (!r || r.tool !== 'cloudcheck' || !Array.isArray(r.found)) return;
+    r.found.forEach(f => {
+      if (!f) return;
+      out.push({
+        qtype: r.qtype || 'username', qvalue: r.qvalue || '', site: f.site, url: f.url,
+        platform: f.platform || '', handle: r.qvalue || '', tools: ['cloudcheck'],
+        tier: 'single', reason: 'edge check — one source', score: 1
+      });
+    });
+  });
+  return out;
+}
+
+/* Jev's verdict lands on the tool rows a moment after the scan closes
+   (grading never blocks results) — surface it here by URL when present. */
+function jevByUrl(job) {
+  const m = new Map();
+  (Array.isArray(job.results) ? job.results : []).forEach(r => {
+    (Array.isArray(r && r.found) ? r.found : []).forEach(f => {
+      if (f && f.jev && f.jev.tier && f.url != null) m.set(String(f.url), String(f.jev.tier));
+    });
+  });
+  return m;
+}
+
+function rankRow(h, withSubject, jev) {
+  const tier = TIER_LABEL[h.tier] ? h.tier : 'single';
+  const li = el('li', 'rank-item tier-' + tier);
+  li.appendChild(el('span', 'ev-tier tier-' + tier, TIER_LABEL[tier]));
+  if (withSubject) li.appendChild(el('span', 'rank-subject', h.qvalue || ''));
+  li.appendChild(el('span', 'rank-site', h.site || h.platform || '—'));
+  if (h.handle && h.handle !== h.qvalue) li.appendChild(el('span', 'rank-handle', '@' + h.handle));
+  if (Array.isArray(h.tools) && h.tools.length) li.appendChild(el('span', 'rank-tools', h.tools.join(' + ')));
+  li.appendChild(el('span', 'rank-why', h.reason || ''));
+  const verdict = h.url != null ? jev.get(String(h.url)) : null;
+  if (verdict) li.appendChild(el('span', 'ev-tier tier-likely', 'jev: ' + verdict));
+  const check = h.check && h.check.state ? String(h.check.state) : '';
+  if (CHECK_LABEL[check]) {
+    const c = el('span', 'ev-tier ' + (check === 'confirmed' ? 'tier-verified' : 'tier-weak'), CHECK_LABEL[check]);
+    if (h.check.title) c.title = String(h.check.title);
+    li.appendChild(c);
+  }
+  const u = h.url != null ? String(h.url) : '';
+  if (/^https?:\/\//i.test(u)) {
+    const a = document.createElement('a');
+    a.href = u;
+    a.target = '_blank';
+    a.rel = 'noopener noreferrer';
+    a.textContent = 'open ↗';
+    a.title = u;
+    li.appendChild(a);
+  }
+  return li;
+}
+
+function buildRanked(job) {
+  const all = jobHits(job).filter(Boolean);
+  const hits = all.filter(h => h.tier !== 'filtered');
+  const soft = all.filter(h => h.tier === 'filtered');
+  const withSubject = jobColumns(job).length > 1;
+  const jev = jevByUrl(job);
+
+  const box = el('section', 'card rank');
+  box.setAttribute('aria-label', 'Ranked findings');
+  const head = el('div', 'rank-head');
+  head.appendChild(el('h3', null, 'Ranked findings'));
+  const counts = {};
+  hits.forEach(h => { counts[h.tier] = (counts[h.tier] || 0) + 1; });
+  const parts = TIER_ORDER.filter(t => counts[t]).map(t => counts[t] + ' ' + TIER_LABEL[t]);
+  if (soft.length) parts.push(soft.length + ' filtered');
+  const v = job.verify || {};
+  if (v.state === 'pending') parts.push('checking pages…');
+  else if (v.confirmed) parts.push(v.confirmed + ' page' + (v.confirmed === 1 ? '' : 's') + ' confirmed live');
+  head.appendChild(el('span', 'rank-sum', parts.length ? parts.join(' · ') : (all.length ? 'no trustworthy hits' : 'no account hits')));
+  box.appendChild(head);
+  if (all.length) {
+    box.appendChild(el('p', 'rank-note',
+      'Accounts that exist for this handle — not a claim that each one is the same person. NEXUS scores that, account by account, and draws the connections.'));
+  }
+
+  if (!all.length) {
+    box.appendChild(el('p', 'rank-empty', 'No platform answered for this subject. That is a real result: the handle is likely unclaimed — try variants, or hand the name to NEXUS.'));
+    return box;
+  }
+  const list = el('ol', 'rank-list');
+  const ordered = hits
+    .slice()
+    .sort((a, b) => tierRank(a.tier) - tierRank(b.tier) || (Number(b.score) || 0) - (Number(a.score) || 0));
+  /* the strongest 25 in view; the rest one click away (a famous handle can
+     have a hundred squatters) */
+  const RANK_VISIBLE = 25;
+  ordered.slice(0, RANK_VISIBLE).forEach(h => list.appendChild(rankRow(h, withSubject, jev)));
+  box.appendChild(list);
+  if (ordered.length > RANK_VISIBLE) {
+    const more = el('button', 'btn btn-ghost btn-xs', 'Show ' + (ordered.length - RANK_VISIBLE) + ' more');
+    more.type = 'button';
+    more.addEventListener('click', () => {
+      ordered.slice(RANK_VISIBLE).forEach(h => list.appendChild(rankRow(h, withSubject, jev)));
+      more.remove();
+    });
+    box.appendChild(more);
+  }
+
+  if (soft.length) {
+    const det = el('details', 'rank-filtered');
+    det.appendChild(el('summary', null, 'Filtered — ' + soft.length + ' hit(s) from hosts that answer "found" for any name (soft-404). Kept as evidence; not counted as accounts.'));
+    const sl = el('ol', 'rank-list');
+    soft.forEach(h => sl.appendChild(rankRow(h, withSubject, jev)));
+    det.appendChild(sl);
+    box.appendChild(det);
+  }
+  return box;
 }
 
 function buildExhibitColumn(c, idx, job, results) {
@@ -2227,9 +2542,12 @@ function buildToolCard(r) {
 
   if (r.error) body.appendChild(el('p', 'tr-error', 'error: ' + r.error));
 
-  /* found accounts → evidence tags */
+  /* found accounts → evidence tags (ranked rows first: score desc, soft-404 last) */
   const found = Array.isArray(r.found) ? r.found : [];
-  const visible = applyDatingFilter(found);
+  const visible = applyDatingFilter(found).slice();
+  if (visible.some(f => f && f.tier)) {
+    visible.sort((a, b) => tierRank(a.tier) - tierRank(b.tier) || (Number(b.score) || 0) - (Number(a.score) || 0));
+  }
   if (visible.length) {
     const list = el('ul', 'ev-list');
     visible.forEach(f => list.appendChild(evidenceRow(f)));
@@ -2282,7 +2600,19 @@ function buildToolCard(r) {
 
 function evidenceRow(f) {
   const li = el('li', 'ev');
+  const tier = f && TIER_LABEL[f.tier] ? f.tier : null;
+  if (tier === 'filtered') li.classList.add('ev-filtered');
   li.appendChild(el('span', 'ev-site', f.site != null ? String(f.site) : (f.url != null ? String(f.url) : 'result')));
+  if (tier) li.appendChild(el('span', 'ev-tier tier-' + tier, TIER_LABEL[tier]));
+  if (f.jev && f.jev.tier) li.appendChild(el('span', 'ev-tier tier-likely', 'jev: ' + String(f.jev.tier)));
+  /* what the hub's own fetch of the page found (lands a moment after the scan) */
+  const check = f.check && f.check.state ? String(f.check.state) : '';
+  if (CHECK_LABEL[check]) {
+    const c = el('span', 'ev-tier ' + (check === 'confirmed' ? 'tier-verified' : 'tier-weak'), CHECK_LABEL[check]);
+    if (f.check.title) c.title = String(f.check.title);
+    li.appendChild(c);
+    if (check === 'gone') li.classList.add('ev-gone');
+  }
   const u = f.url != null ? String(f.url) : '';
   if (/^https?:\/\//i.test(u)) {
     const a = document.createElement('a');
@@ -2460,22 +2790,166 @@ function openSettings() {
   const modal = $('#settingsModal');
   $('#settingsBase').value = lsGet(LS_BASE) || '';
   $('#settingsToken').value = lsGet(LS_TOKEN) || '';
+  $('#settingsNexus').value = lsGet(LS_NEXUS) || '';
+  $('#settingsNexusApi').value = lsGet(LS_NEXUS_API) || '';
+  $('#settingsNexusToken').value = lsGet(LS_NEXUS_TOKEN) || '';
   if (!modal.open) modal.showModal();
 }
 
 function saveSettings() {
   const base = $('#settingsBase').value.trim().replace(/\/+$/, '');
   const token = $('#settingsToken').value.trim();
-  if (base && !/^https?:\/\//i.test(base)) {
-    toast('API base URL should start with http:// or https:// (or be empty for same origin).', 'warn');
-    return;
+  const nexus = $('#settingsNexus').value.trim().replace(/\/+$/, '');
+  const nexusApi = $('#settingsNexusApi').value.trim().replace(/\/+$/, '');
+  const nexusToken = $('#settingsNexusToken').value.trim();
+  const urls = [['API base URL', base], ['NEXUS workbench URL', nexus], ['NEXUS API URL', nexusApi]];
+  for (const [label, u] of urls) {
+    if (u && !/^https?:\/\//i.test(u)) {
+      toast(label + ' should start with http:// or https://.', 'warn');
+      return;
+    }
   }
   if (base) lsSet(LS_BASE, base); else lsDel(LS_BASE);
   if (token) lsSet(LS_TOKEN, token); else lsDel(LS_TOKEN);
+  if (nexus && nexus !== DEFAULT_NEXUS) lsSet(LS_NEXUS, nexus); else lsDel(LS_NEXUS);
+  if (nexusApi) lsSet(LS_NEXUS_API, nexusApi); else lsDel(LS_NEXUS_API);
+  if (nexusToken) lsSet(LS_NEXUS_TOKEN, nexusToken); else lsDel(LS_NEXUS_TOKEN);
   $('#settingsModal').close();
   toast('Settings saved — re-checking API…', 'success');
+  applyNexusLink();
   checkHealth();
   fetchTools();
+}
+
+/* ============================================================
+   NEXUS handoff — the hub finds accounts, NEXUS draws the graph
+============================================================ */
+function nexusUi() {
+  return (lsGet(LS_NEXUS) || DEFAULT_NEXUS).trim().replace(/\/+$/, '');
+}
+
+/* The API behind that UI: the public workbench has its own API host, a
+   self-hosted pair shares one origin. */
+function nexusApi() {
+  const set = (lsGet(LS_NEXUS_API) || '').trim().replace(/\/+$/, '');
+  if (set) return set;
+  try {
+    const h = new URL(nexusUi()).hostname.toLowerCase();
+    return (h === 'qalarc.com' || h.endsWith('.qalarc.com')) ? 'https://nexus-api.qalarc.com' : nexusUi();
+  } catch (_) { return nexusUi(); }
+}
+
+function getNexusToken() { return lsGet(LS_NEXUS_TOKEN) || ''; }
+
+function applyNexusLink() {
+  const a = $('#nexusLink');
+  if (a) a.href = nexusUi() + '/';
+}
+
+/* What a job says about its subject, in NEXUS intake shape. */
+function subjectOf(job) {
+  const s = {};
+  const v = job && job.value;
+  const name = v && typeof v === 'object' ? String(v.name || '').trim() : '';
+  if (name) s.name = name;
+  const cols = jobColumns(job);
+  const take = (qt, key) => {
+    const c = cols.find(x => x.qtype === qt && x.value);
+    if (c) (s[key] = s[key] || []).push(c.value);
+  };
+  take('username', 'usernames');
+  take('phone', 'phones');
+  take('email', 'emails');
+  take('image', 'images');
+  return s;
+}
+
+/* The job as it stands on the server — the page check may have landed since
+   the scan closed, and the handoff should carry its verdicts. */
+async function freshJob() {
+  const j = state.job;
+  if (!j || !j.verify || j.verify.state !== 'pending') return j;
+  const id = state.jobId;
+  const t0 = Date.now();
+  while (Date.now() - t0 < 25000) {
+    await new Promise(r => setTimeout(r, 1500));
+    if (state.jobId !== id) return j;
+    const r = await api('/api/jobs/' + encodeURIComponent(id));
+    if (!r.ok || !r.data || !r.data.verify || r.data.verify.state !== 'pending') {
+      if (r.ok && r.data) applyJobData({ hits: r.data.hits, results: r.data.results, verify: r.data.verify }, { silent: true });
+      break;
+    }
+  }
+  return state.job || j;
+}
+
+/* POST /api/intake → a new case holding the subject (and the job's findings,
+   when a snapshot is passed); NEXUS queues its ordered investigation itself
+   and the graph opens in a new tab. */
+/* `snapshot` may be a function: it is awaited after the tab is open, so the
+   page check can land first without costing the click its user gesture. */
+async function sendToNexus(subject, snapshot) {
+  if (state.sending) return false;
+  const base = nexusApi();
+  const tok = getNexusToken();
+  state.sending = true;
+  renderJobHeader();
+  /* The tab has to open inside the click's user gesture — a window.open after
+     an await is popup-blocked. Open it blank now and steer it once the case
+     exists; close it if the handoff fails. */
+  const tab = window.open('about:blank', '_blank');
+  if (tab) {
+    try {
+      tab.opener = null;
+      tab.document.title = 'NEXUS — opening case…';
+      tab.document.body.textContent = 'Opening the case in NEXUS…';
+    } catch (_) { /* cross-origin blank — nothing to decorate */ }
+  }
+  const ctrl = new AbortController();
+  let timer = null;
+  try {
+    const snap = typeof snapshot === 'function' ? await snapshot() : snapshot;
+    timer = setTimeout(() => ctrl.abort(), 30000);
+    const res = await fetch(base + '/api/intake', {
+      method: 'POST',
+      headers: Object.assign(
+        { 'Content-Type': 'application/json', 'Accept': 'application/json' },
+        tok ? { 'Authorization': 'Bearer ' + tok } : {}
+      ),
+      body: JSON.stringify({
+        subject: Object.assign({}, subject, snap ? { hub_snapshot: snap } : {}),
+        run: true
+      }),
+      signal: ctrl.signal
+    });
+    let data = null;
+    try { data = await res.json(); } catch (_) { /* non-JSON body */ }
+    if (res.status === 201 && data && data.case && data.case.id) {
+      /* ?case= opens it; ?token= signs the new tab in when that NEXUS is gated */
+      let url = nexusUi() + '/?case=' + encodeURIComponent(data.case.id);
+      if (tok) url += '&token=' + encodeURIComponent(tok);
+      if (tab) tab.location.replace(url);
+      else window.open(url, '_blank', 'noopener');
+      toast('Case opened in NEXUS — ' + (data.note || 'investigation queued') + '.', 'success', 9000);
+      return true;
+    }
+    if (tab) tab.close();
+    if (res.status === 401) {
+      toast(errText(data, 'NEXUS refused the handoff — add its access token in Settings.'), 'error', 9000);
+      openSettings();
+    } else {
+      toast('NEXUS could not open the case (HTTP ' + res.status + '): ' + errText(data, 'no detail'), 'error', 9000);
+    }
+    return false;
+  } catch (_) {
+    if (tab) tab.close();
+    toast('NEXUS is unreachable at ' + base + ' — check its URL in Settings.', 'error', 9000);
+    return false;
+  } finally {
+    if (timer) clearTimeout(timer);
+    state.sending = false;
+    renderJobHeader();
+  }
 }
 
 /* ============================================================
@@ -2517,10 +2991,18 @@ function bindUI() {
   $('#datingScan').addEventListener('click', startDating);
 
   /* Enter submits the scan */
-  [['caseUsername'], ['casePhone'], ['caseEmail'], ['caseImage']].forEach(p => {
+  [['caseName'], ['caseUsername'], ['casePhone'], ['caseEmail'], ['caseImage']].forEach(p => {
     $('#' + p[0]).addEventListener('keydown', e => {
       if (e.key === 'Enter') { e.preventDefault(); $('#caseScan').click(); }
     });
+  });
+  $('#caseNexus').addEventListener('click', nexusDirect);
+  $('#nexusSend').addEventListener('click', () => {
+    if (!state.job) return;
+    const job = state.job;
+    /* the tab opens at once (inside the click); the snapshot follows once the
+       hub's page check has landed, so NEXUS gets the verdicts */
+    sendToNexus(subjectOf(job), freshJob);
   });
   $('#datingInput').addEventListener('keydown', e => {
     if (e.key === 'Enter') { e.preventDefault(); $('#datingScan').click(); }
@@ -2584,6 +3066,7 @@ function init() {
   state.datingOnly = lsGet(LS_DATING) === '1';
   bindUI();
   initPointerHud();
+  applyNexusLink();
   selectTab('case');
   $('#datingOnly').checked = state.datingOnly;
   renderChips();          /* placeholder state until tools arrive */

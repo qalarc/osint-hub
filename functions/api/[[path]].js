@@ -10,9 +10,17 @@
 
      GET  /api/health      → lite health marker (mode:"lite")
      GET  /api/tools       → the two lite tools
-     POST /api/lite/check  → synchronous edge username scan (~44 platforms)
+     POST /api/lite/check  → synchronous edge username scan (~40 platforms)
      POST /api/lite/pivots → instant Google-dork pivots for a phone number
      *    /api/*           → 501 (full engine not available in lite mode)
+
+   SEARCH IS PRIVATE
+   -----------------
+   The two POST routes require `Authorization: Bearer $OSINT_ACCESS_KEY`
+   (a secret on the Pages project). Without the secret configured they refuse
+   to run at all — fail closed, never open. /api/health stays public and
+   reports `search: "open" | "key" | "unconfigured"` so the UI can prompt.
+   Re-verify the site list with `node scripts/lite_calibrate.mjs`.
 
    FREE-PLAN SUBREQUEST BUDGET (the design constraint)
    --------------------------------------------------
@@ -31,7 +39,9 @@
      • no redirect is followed, so per-site detection works from the immediate
        status code + Location header (see SITES below).
 
-   DETECTION RULES (conservative by design — verified empirically 2026-09)
+   DETECTION RULES (conservative by design — verified empirically 2026-09,
+   re-verified 2026-12: x.com, last.fm, myanimelist.net and roblox.com had
+   become soft-404s — every random handle "found" — and were removed)
    -----------------------------------------------------------------------
    Sites were probed with a known-existing and a known-missing username:
    only platforms whose missing-profile response is reliably distinguishable
@@ -44,8 +54,6 @@
      redirUser             found ⇔ 2xx, or 3xx whose Location still contains
                            the username (canonicalisation redirect; missing is
                            a plain 404 on these sites)
-     roblox                special: 3xx whose Location is NOT the
-                           "request-error" page (missing users bounce there)
      sniff                 2xx AND cheap body markers (tiny JSON pages or the
                            steam error string; body reads skipped if huge)
 
@@ -63,11 +71,42 @@ const RATE_WINDOW_MS = 60 * 60 * 1000;
 
 /* ------------------------------------------------------------------ tools */
 
+/* ------------------------------------------------------------- access --- */
+
+/* Search is private: both POST routes need the project secret as a bearer
+   token. Unset secret → refuse to run (fail closed). */
+function accessKey(env) {
+  return ((env && env.OSINT_ACCESS_KEY) || '').trim();
+}
+
+function searchMode(env) {
+  return accessKey(env) ? 'key' : 'unconfigured';
+}
+
+/* → null when allowed, else the 401 Response. */
+function requireAccess(request, env) {
+  const key = accessKey(env);
+  if (!key) {
+    return json(401, {
+      error: 'lite search is private: set OSINT_ACCESS_KEY on this Pages project to enable it',
+      code: 'search_unconfigured'
+    });
+  }
+  const given = (request.headers.get('authorization') || '').replace(/^Bearer\s+/i, '').trim();
+  if (given !== key) {
+    return json(401, {
+      error: 'access key required — enter it in Settings ⚙',
+      code: 'search_private'
+    });
+  }
+  return null;
+}
+
 const HEALTH = {
   ok: true,
   version: VERSION,
   tools_installed: 2,
-  auth_required: false,
+  auth_required: true,
   mode: 'lite'
 };
 
@@ -102,7 +141,6 @@ const SITES = [
   { site: 'GitHub Gist',       url: u => 'https://gist.github.com/' + u },                   /* probe: 200/404 */
   { site: 'GitHub Pages',      url: u => 'https://' + u + '.github.io/' },                   /* probe: 200/404 */
   { site: 'GitLab',            url: u => 'https://gitlab.com/' + u },                        /* probe: 200/302→login (missing) */
-  { site: 'X (Twitter)',       url: u => 'https://x.com/' + u },                             /* probe: 200/404 */
   { site: 'YouTube',           url: u => 'https://www.youtube.com/@' + u },                  /* probe: 200/404 */
   { site: 'Medium',            url: u => 'https://medium.com/@' + u },                       /* probe: 200/403 (missing) */
   { site: 'Dev.to',            url: u => 'https://dev.to/' + u },                            /* probe: 200/404 */
@@ -112,7 +150,6 @@ const SITES = [
   { site: 'Flickr',            url: u => 'https://www.flickr.com/people/' + u },             /* probe: 200/404 */
   { site: 'Vimeo',             url: u => 'https://vimeo.com/' + u },                         /* probe: 200/404 */
   { site: 'SoundCloud',        url: u => 'https://soundcloud.com/' + u },                    /* probe: 200/404 */
-  { site: 'Last.fm',           url: u => 'https://www.last.fm/user/' + u },                  /* probe: 200/404 */
   { site: 'Tumblr',            url: u => 'https://' + u + '.tumblr.com/' },                  /* probe: 200/404 */
   { site: 'Steam',             url: u => 'https://steamcommunity.com/id/' + u,
     sniff: { absent: ['could not be found'] } },                       /* 200 always; missing body carries the error string */
@@ -127,9 +164,8 @@ const SITES = [
   { site: 'Gumroad',           url: u => 'https://gumroad.com/' + u,             rule: 'redirUser' }, /* 200|301→/{u}, missing 404 */
   /* --- gaming --- */
   /* NB: omitted on purpose (unverifiable via status codes): instagram,
-     tiktok, twitch, spotify, pinterest — all answer 200 for missing profiles. */
-  { site: 'Roblox',            url: u => 'https://www.roblox.com/users/profile?username=' + u,
-    rule: 'roblox' },                                                  /* 302→/users/{id}/profile, missing 302→request-error */
+     tiktok, twitch, spotify, pinterest, x.com, last.fm, myanimelist.net,
+     roblox.com — all answer 200 for missing profiles. */
   { site: 'Minecraft',         url: u => 'https://api.mojang.com/users/profiles/minecraft/' + u }, /* API: 200/404 */
 
   /* --- dev / code --- */
@@ -152,7 +188,6 @@ const SITES = [
   { site: 'Lichess',           url: u => 'https://lichess.org/api/user/' + u },              /* API: 200/404 */
   { site: '9GAG',              url: u => 'https://9gag.com/u/' + u },                       /* probe: 200/404 */
   { site: 'Letterboxd',        url: u => 'https://letterboxd.com/' + u + '/' },              /* probe: 200/404 */
-  { site: 'MyAnimeList',       url: u => 'https://myanimelist.net/profile/' + u },           /* probe: 200/404 */
   { site: 'Redbubble',         url: u => 'https://www.redbubble.com/people/' + u + '/shop' }, /* probe: 200/404 */
   { site: 'Speaker Deck',      url: u => 'https://speakerdeck.com/' + u },                   /* probe: 200/404 */
   { site: 'Goodreads',         url: u => 'https://www.goodreads.com/' + u,         rule: 'redirUser' }, /* 301→/user/show/…-{u}…, missing 404 */
@@ -286,7 +321,9 @@ async function probeSite(def, user) {
 
 /* --------------------------------------------------------- endpoints ----- */
 
-async function liteCheck(request) {
+async function liteCheck(request, env) {
+  const denied = requireAccess(request, env);
+  if (denied) return denied;
   if (!rateAllow(clientIp(request))) {
     return json(429, { error: 'rate limited: lite cloud mode allows ' + RATE_LIMIT + ' scans/hour per IP' });
   }
@@ -311,7 +348,9 @@ async function liteCheck(request) {
   return json(200, { found: found });
 }
 
-function litePivots(request) {
+function litePivots(request, env) {
+  const denied = requireAccess(request, env);
+  if (denied) return denied;
   if (!rateAllow(clientIp(request))) {
     return json(429, { error: 'rate limited: lite cloud mode allows ' + RATE_LIMIT + ' scans/hour per IP' });
   }
@@ -373,16 +412,16 @@ export async function onRequest(context) {
   }
 
   if (path === '/api/health' && method === 'GET') {
-    return json(200, HEALTH);
+    return json(200, Object.assign({ search: searchMode(context.env) }, HEALTH));
   }
   if (path === '/api/tools' && method === 'GET') {
     return json(200, TOOLS);
   }
   if (path === '/api/lite/check' && method === 'POST') {
-    return liteCheck(request);
+    return liteCheck(request, context.env);
   }
   if (path === '/api/lite/pivots' && method === 'POST') {
-    return litePivots(request);
+    return litePivots(request, context.env);
   }
 
   /* everything else — /api/scan, /api/jobs/*, wrong methods, bare /api —

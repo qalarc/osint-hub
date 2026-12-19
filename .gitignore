@@ -7,3 +7,8 @@ __pycache__/
 node_modules/
 .wrangler/
 .opencode/
+
+# Scanner report litter: sherlock used to drop <username>.txt into the repo
+# root on every scan (it now runs with --no-txt). Root-level .txt only.
+/*.txt
+!/robots.txt

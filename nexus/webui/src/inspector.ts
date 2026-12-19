@@ -70,6 +70,11 @@ export function pivotToTask(
       return { kind: 'archon_ground', params: rest ? { question: rest } : {} };
     case 'web_pivots':
       return { kind: 'web_pivots', params: {} };
+    case 'investigate':
+    case 'link_names':
+    case 'email_waterfall':
+      // the ordered pathways take no parameters — the target says it all
+      return { kind: head, params: {} };
     default:
       return { kind: head, params: rest ? { scan: rest } : {} };
   }
@@ -172,6 +177,15 @@ export class Inspector {
     clear(this.bodyEl);
     this.bodyEl.append(this.subtabs());
 
+    // GLM story blurb (set by POST /api/cases/{id}/story) — highlight box
+    const blurb = e.data?.story_blurb;
+    if (typeof blurb === 'string' && blurb) {
+      this.bodyEl.append(h('div', { class: 'blurb-box' },
+        h('span', { class: 'panel-label' }, 'story blurb'),
+        h('div', { class: 'blurb-text' }, blurb),
+      ));
+    }
+
     // fields
     const labelInput = h('input', { class: 'input input-sm', type: 'text', value: e.label, spellcheck: 'false' }) as HTMLInputElement;
     const commitLabel = (): void => {
@@ -272,8 +286,255 @@ export class Inspector {
         h('span', { class: 'panel-label' }, `evidence · ${d.evidence.length}`),
         evList,
       ),
+      ...(String(e.etype) === 'person' ? [this.sweepResultsSection(e), this.identitySection(e)] : []),
+      ...(String(e.etype) === 'username' ? [this.handleIdentitySection(e)] : []),
+      ...(String(e.etype) === 'social_profile' ? [this.profileSection(e)] : []),
+      ...(['person', 'username'].includes(String(e.etype)) ? [this.suggestionsSection(e)] : []),
+      ...(['person', 'username'].includes(String(e.etype)) ? [this.monitorSection(e)] : []),
+      ...(String(e.etype) === 'email' ? [this.breachSection(e)] : []),
+      ...(String(e.etype) === 'username' ? [this.breachHintSection(e)] : []),
       this.actionsSection(e),
     );
+  }
+
+  /**
+   * Diff-watch toggle (private instance): POST /api/cases/{id}/monitors
+   * {entity_id, kind, interval_hours:24}; when one exists show its state +
+   * a stop button (DELETE /api/monitors/{id}).
+   */
+  private monitorSection(e: Entity): HTMLElement {
+    const wrap = h('div', { class: 'field monitor-field' },
+      h('span', { class: 'panel-label' }, 'monitor'),
+      h('div', { class: 'muted small' }, 'checking…'),
+    );
+    const caseId = this.cb.caseId();
+    if (!caseId) {
+      const body = wrap.querySelector<HTMLElement>('.muted');
+      if (body) body.textContent = 'no case selected';
+      return wrap;
+    }
+    const rerender = (): void => {
+      if (this.entityId !== e.id) return; // switched entity meanwhile
+      wrap.replaceWith(this.monitorSection(e));
+    };
+    void api.listMonitors(caseId).then(({ monitors }) => {
+      const body = wrap.querySelector<HTMLElement>('.muted');
+      if (!body) return; // section torn down
+      const mine = monitors.find((m) => m.entity_id === e.id);
+      if (mine) {
+        body.remove();
+        wrap.append(
+          h('div', { class: 'row gap6 monitor-state' },
+            h('span', { class: 'dot dot-warn', title: 'monitor active' }),
+            h('span', { class: 'small' },
+              `watching — every ${mine.interval_hours}h · new hits last run: ${mine.last_new_hits ?? 0}`),
+          ),
+          h('button', {
+            class: 'btn btn-sm btn-danger', type: 'button', title: 'DELETE /api/monitors/{id}',
+            onclick: () => {
+              void guarded(api.deleteMonitor(mine.id).then((r) => {
+                rerender();
+                return r;
+              }), 'monitor stopped');
+            },
+          }, '⏹ stop watching'),
+        );
+        return;
+      }
+      body.remove();
+      wrap.append(h('button', {
+        class: 'btn btn-sm', type: 'button',
+        title: 'POST /api/cases/{id}/monitors — re-run every 24h and diff new hits into the timeline',
+        onclick: () => {
+          const kind = String(e.etype) === 'person' ? 'investigate' : 'hub_scan';
+          void guarded(api.createMonitor(caseId, {
+            entity_id: e.id, kind, interval_hours: 24,
+          }).then((r) => {
+            rerender();
+            return r;
+          }), 'watching — re-runs every 24h, 🆕 hits land in the timeline');
+        },
+      }, '⏱ watch for changes'));
+    }).catch((err) => {
+      const body = wrap.querySelector<HTMLElement>('.muted');
+      if (body) body.textContent = `monitors unavailable: ${err instanceof Error ? err.message : String(err)}`;
+    });
+    return wrap;
+  }
+
+  /** Email entities: GET /api/entities/{id}/breaches → breach cards or hint. */
+  private breachSection(e: Entity): HTMLElement {
+    const wrap = h('div', { class: 'field breach-field' },
+      h('span', { class: 'panel-label' }, 'breach check'),
+      h('div', { class: 'muted small' }, 'checking…'),
+    );
+    void api.breaches(e.id).then((r) => {
+      const body = wrap.querySelector<HTMLElement>('.muted');
+      if (!body) return;
+      if (r.hint) {
+        body.textContent = r.hint;
+        return;
+      }
+      const breaches = r.breaches ?? [];
+      body.remove();
+      if (breaches.length === 0) {
+        wrap.append(h('div', { class: 'muted small' }, 'no known breaches for this address ✓'));
+        return;
+      }
+      const list = h('div', { class: 'breach-list' });
+      for (const b of breaches) {
+        list.append(h('div', { class: 'breach-row' },
+          h('div', { class: 'row gap6' },
+            h('span', { class: 'breach-title' }, b.title),
+            h('span', { class: 'muted small mono' }, b.date ? String(b.date).slice(0, 10) : '—'),
+          ),
+          h('div', { class: 'row gap6 wrap breach-meta' },
+            b.domain ? h('span', { class: 'mono muted small' }, b.domain) : null,
+            h('span', { class: 'chip chip-rel mono', title: 'accounts exposed' }, `${b.pwn_count} pwned`),
+            ...(b.data_classes ?? []).map((dc) => h('span', { class: 'chip dc-chip' }, dc)),
+          ),
+        ));
+      }
+      wrap.append(list);
+    }).catch((err) => {
+      const body = wrap.querySelector<HTMLElement>('.muted');
+      if (body) body.textContent = `breach check unavailable: ${err instanceof Error ? err.message : String(err)}`;
+    });
+    return wrap;
+  }
+
+  /** Username entities: flowsint breach-pivot hint + one-click enrich. */
+  private breachHintSection(e: Entity): HTMLElement {
+    return h('div', { class: 'field breach-field' },
+      h('span', { class: 'panel-label' }, 'breach check'),
+      h('div', { class: 'muted small' },
+        'breach lookups key on an email — pivot this handle through its known addresses with flowsint:'),
+      h('button', {
+        class: 'btn btn-sm', type: 'button',
+        title: 'flowsint_enrich · email_to_breaches, username_to_dehashed',
+        onclick: () => {
+          const caseId = this.cb.caseId();
+          if (!caseId) { toast('no case selected', 'warn'); return; }
+          void guarded(api.createTask(caseId, {
+            kind: 'flowsint_enrich', target: e.id,
+            params: { enrichers: ['email_to_breaches', 'username_to_dehashed'] },
+          }).then((t) => {
+            this.cb.taskStarted(t);
+            return t;
+          }), 'flowsint_enrich queued (breach pivots)');
+        },
+      }, '▶ flowsint enrich (email_to_breaches / username_to_dehashed)'),
+    );
+  }
+
+  /**
+   * Pseudonym + overlap leads (GET /api/cases/{id}/suggestions/{entity_id}).
+   * Feature may be absent (404 on some instances) → hide the block silently.
+   */
+  private suggestionsSection(e: Entity): HTMLElement {
+    const wrap = h('div', { class: 'field' },
+      h('span', { class: 'panel-label' }, 'suggestions'),
+      h('div', { class: 'muted small' }, 'checking…'),
+    );
+    const caseId = this.cb.caseId();
+    if (!caseId) {
+      const body = wrap.querySelector<HTMLElement>('.muted');
+      if (body) body.textContent = 'no case selected';
+      return wrap;
+    }
+    void api.getSuggestions(caseId, e.id).then((s) => {
+      const body = wrap.querySelector<HTMLElement>('.muted');
+      if (!body) return; // section was torn down (switched entity)
+      const pseu = s.pseudonyms ?? [];
+      const over = s.overlaps ?? [];
+      if (pseu.length === 0 && over.length === 0) {
+        body.textContent = 'no pseudonym / overlap leads';
+        return;
+      }
+      body.remove();
+      if (pseu.length > 0) {
+        wrap.append(h('div', { class: 'muted small sugg-sub' }, `pseudonym candidates · ${pseu.length}`));
+      }
+      for (const p of pseu) {
+        const pct = Math.max(0, Math.min(100, Math.round(p.similarity * 100)));
+        const target = this.cb.entities().find((x) => x.id === p.entity_id);
+        wrap.append(h('div', { class: 'sugg-row' },
+          h('span', { class: 'sugg-label', title: `${p.label} (${p.entity_id})` }, p.label),
+          h('span', { class: 'sugg-sim mono', title: `similarity ${p.similarity.toFixed(3)}` }, `${pct}%`),
+          h('button', {
+            class: 'btn btn-xs', type: 'button', title: 'merge into one entity (preview first)',
+            onclick: () => this.openMergeModal(e, target ?? { ...e, id: p.entity_id, label: p.label }),
+          }, '⇉ merge'),
+          h('button', { class: 'btn btn-xs', type: 'button', onclick: () => this.cb.navigate(p.entity_id) }, 'view'),
+        ));
+      }
+      if (over.length > 0) {
+        wrap.append(h('div', { class: 'muted small sugg-sub' }, `overlaps · ${over.length}`));
+      }
+      for (const o of over) {
+        wrap.append(h('div', { class: 'sugg-row' },
+          h('span', { class: 'sugg-label', title: `${o.label} (${o.entity_id})` }, o.label),
+          h('span', { class: 'sugg-sim mono', title: (o.via ?? []).join(' · ') }, `shared ${o.shared}`),
+          h('span', { class: 'sugg-via', title: (o.via ?? []).join(' · ') }, truncate((o.via ?? []).join(', '), 44)),
+          h('button', { class: 'btn btn-xs', type: 'button', onclick: () => this.cb.navigate(o.entity_id) }, 'view'),
+        ));
+      }
+    }).catch(() => {
+      // 404/400 → feature absent on this instance: hide the block silently
+      wrap.remove();
+    });
+    return wrap;
+  }
+
+  /** Person sweeps: derived handles + hit counts, one click to jump. */
+  private sweepResultsSection(e: Entity): HTMLElement {
+    const wrap = h('div', { class: 'field' },
+      h('span', { class: 'panel-label' }, 'sweep results'),
+      h('div', { class: 'muted', style: 'font-size:11px' }, 'checking…'),
+    );
+    const caseId = this.cb.caseId();
+    if (!caseId) {
+      const body = wrap.querySelector('div.muted');
+      if (body) body.textContent = 'no case selected';
+      return wrap;
+    }
+    void api.getGraph(caseId).then((g) => {
+      const body = wrap.querySelector('div.muted');
+      if (!body) return;
+      const cands = g.nodes.filter((n) => n.data?.method === 'person_sweep');
+      if (cands.length === 0) {
+        body.textContent = 'no person sweep run yet — ◆ investigate (below) derives handles from the name and sweeps them';
+        return;
+      }
+      body.remove();
+      const list = h('div', { class: 'sweep-list' });
+      let total = 0;
+      for (const c of cands) {
+        const hitIds = new Set<string>();
+        for (const edge of g.edges) {
+          const other = edge.src === c.id ? edge.dst : edge.dst === c.id ? edge.src : null;
+          if (other === null || other === e.id) continue;
+          const n = g.nodes.find((x) => x.id === other);
+          if (n && n.data?.url) hitIds.add(other);
+        }
+        total += hitIds.size;
+        const row = h('div', {
+          class: 'rel-item', tabindex: '0',
+          title: `${hitIds.size} profile hits — click to inspect`,
+          onclick: () => this.cb.navigate(c.id),
+          onkeydown: (ev: KeyboardEvent) => { if (ev.key === 'Enter') this.cb.navigate(c.id); },
+        },
+          h('span', { class: 'chip chip-rel' }, String(hitIds.size)),
+          h('span', { class: 'rel-other' }, truncate(c.label, 30)),
+        );
+        list.append(row);
+      }
+      wrap.querySelector('.panel-label')?.replaceWith(
+        h('span', { class: 'panel-label' }, `sweep results · ${total} hits`),
+      );
+      wrap.append(list);
+    }).catch(() => { /* graph unavailable — leave the checking note */ });
+    return wrap;
   }
 
   private relRow(r: Relation, selfId: string): HTMLElement {
@@ -287,6 +548,132 @@ export class Inspector {
       h('span', { class: 'rel-dir' }, dir),
       h('span', { class: 'chip chip-rel' }, r.rel),
       h('span', { class: 'rel-other' }, truncate(this.cb.labelOf(other), 34)),
+    );
+  }
+
+
+  /** Identity-confidence ranking for person candidates. */
+  private identitySection(e: Entity): HTMLElement {
+    const wrap = h('div', { class: 'field' },
+      h('span', { class: 'panel-label' }, 'identity confidence'),
+      h('div', { class: 'muted', style: 'font-size:11px' }, 'checking…'),
+    );
+    const caseId = this.cb.caseId();
+    if (!caseId) return wrap;
+    void api.getIdentity(caseId, e.id).then((d) => {
+      const body = wrap.querySelector('div.muted');
+      if (!body) return;
+      const ranked = d.ranked ?? [];
+      if (ranked.length === 0) {
+        body.textContent = 'no handles to score yet — ◆ investigate (below) derives handles from the name, sweeps them and scores each';
+        return;
+      }
+      body.remove();
+      const list = h('div', { class: 'sweep-list' });
+      for (const r of ranked.slice(0, 8)) {
+        const cls = r.verdict === 'likely-match' ? 'chip-ok' : r.verdict === 'possible-match' ? 'chip-warn' : 'chip-rel';
+        const row = h('div', {
+          class: 'rel-item', tabindex: '0',
+          title: (r.signals ?? []).map((s: {signal: string}) => s.signal).join('\n'),
+          onclick: () => this.cb.navigate(r.entity_id),
+          onkeydown: (ev: KeyboardEvent) => { if (ev.key === 'Enter') this.cb.navigate(r.entity_id); },
+        },
+          h('span', { class: `chip ${cls}` }, `${r.score}`),
+          h('span', { class: 'rel-other' }, truncate(r.label, 26)),
+          h('span', { class: 'muted', style: 'font-size:10px' }, r.verdict),
+        );
+        list.append(row);
+      }
+      wrap.append(list);
+      wrap.append(h('div', { class: 'muted', style: 'font-size:10px;margin-top:4px' },
+        'hover a row for the identity signals (email match, gravatar links, registration clusters)'));
+    }).catch(() => {
+      const body = wrap.querySelector('div.muted');
+      if (body) body.textContent = 'identity scoring unavailable on this instance';
+    });
+    return wrap;
+  }
+
+  /** Handle node: is this account really the subject's? (connectors/identity.rs) */
+  private handleIdentitySection(e: Entity): HTMLElement {
+    const d = e.data ?? {};
+    const wrap = h('div', { class: 'field identity-field' },
+      h('span', { class: 'panel-label' }, 'identity — is this the subject?'),
+    );
+    const score = typeof d.identity_score === 'number' ? d.identity_score : null;
+    if (score === null) {
+      wrap.append(h('div', { class: 'muted small' },
+        'not scored yet — ◆ investigate on the person (or ◈ find the name from this handle) scores every handle'));
+      return wrap;
+    }
+    const verdict = typeof d.identity_verdict === 'string' ? d.identity_verdict : '';
+    const cls = verdict === 'likely-match' ? 'chip-ok' : verdict === 'possible-match' ? 'chip-warn' : 'chip-rel';
+    const signals = Array.isArray(d.identity_signals) ? d.identity_signals as Array<{ signal?: string; weight?: number }> : [];
+    wrap.append(
+      h('div', { class: 'row gap6' },
+        h('span', { class: `chip ${cls}`, title: 'identity score 0-100 — how sure NEXUS is this account belongs to the person' }, `${score} · ${verdict}`),
+        typeof d.origin === 'string'
+          ? h('span', { class: 'chip chip-rel', title: 'how this handle entered the case' }, String(d.origin))
+          : null,
+      ),
+      ...(signals.length ? [h('div', { class: 'identity-signals' }, ...signals.map((s) => {
+        const w = Number(s.weight);
+        const pos = w >= 0;
+        return h('div', { class: 'identity-signal' },
+          h('span', { class: `mono identity-w ${pos ? 'pos' : 'neg'}` }, pos ? `+${w}` : String(w)),
+          h('span', { class: 'small' }, String(s.signal ?? '')),
+        );
+      }))] : []),
+    );
+    return wrap;
+  }
+
+  /** Account node (social_profile): who it says it is, where it lives, how sure we are it exists. */
+  private profileSection(e: Entity): HTMLElement {
+    const d = e.data ?? {};
+    const str = (k: string): string => (typeof d[k] === 'string' ? String(d[k]) : '');
+    const tier = str('tier');
+    const tools = Array.isArray(d.tools) ? d.tools.map(String) : [];
+    const linked = Array.isArray(d.linked) ? d.linked as Array<{ platform?: string; handle?: string }> : [];
+    const url = str('url');
+    const avatar = str('avatar');
+    const kv = (k: string, v: string): HTMLElement =>
+      h('div', { class: 'profile-kv' }, h('span', { class: 'profile-k' }, k), h('span', { class: 'profile-v' }, v));
+
+    return h('div', { class: 'field profile-field' },
+      h('span', { class: 'panel-label' }, 'profile'),
+      h('div', { class: 'profile-head' },
+        /^https?:\/\//i.test(avatar)
+          ? h('img', { class: 'profile-avatar', src: avatar, alt: '', referrerpolicy: 'no-referrer', loading: 'lazy' })
+          : null,
+        h('div', { class: 'profile-id' },
+          h('div', { class: 'profile-name' }, str('display_name') || `@${str('username') || e.label}`),
+          h('div', { class: 'muted small mono' },
+            [str('platform') || String(e.etype), str('location') ? `· ${str('location')}` : ''].filter(Boolean).join(' ')),
+        ),
+        tier
+          ? h('span', {
+            class: `chip ${tier === 'verified' ? 'chip-ok' : tier === 'weak' || tier === 'filtered' ? 'chip-warn' : 'chip-rel'}`,
+            title: 'existence confidence — how many tools found it, and how reliable the host is',
+          }, `exists: ${tier}`)
+          : null,
+        str('page_check') === 'confirmed'
+          ? h('span', {
+            class: 'chip chip-ok',
+            title: 'the hub fetched this page itself and found the handle on it',
+          }, 'page confirmed')
+          : null,
+      ),
+      str('bio') ? h('div', { class: 'profile-bio' }, str('bio')) : null,
+      tools.length || linked.length
+        ? h('div', { class: 'profile-meta' },
+          tools.length ? kv('found by', tools.join(' + ')) : null,
+          linked.length ? kv('links to', linked.map((l) => `${l.handle ?? ''} @ ${l.platform ?? ''}`).join(', ')) : null,
+        )
+        : null,
+      url
+        ? h('a', { class: 'btn btn-sm profile-open', href: url, target: '_blank', rel: 'noopener noreferrer' }, 'open profile ↗')
+        : null,
     );
   }
 
@@ -342,6 +729,59 @@ export class Inspector {
         onclick: () => post('hub_scan', { scan: scanKindFor(String(e.etype)), value: e.label }, 'hub_scan queued'),
       }, '▶ hub scan'));
     }
+    if (String(e.etype) === 'username') {
+      actionButtons.push(h('button', {
+        class: 'btn btn-sm', type: 'button',
+        title: 'find the name — read the profile behind this handle, confirm the person it belongs to (or pull them in), then investigate that person',
+        onclick: () => post('link_names', {}, 'link_names queued — pulling the name behind the handle'),
+      }, '◈ find the name'));
+    }
+    if (String(e.etype) === 'email') {
+      actionButtons.push(h('button', {
+        class: 'btn btn-sm', type: 'button',
+        title: 'email waterfall — registrations → profiles → handles, each scored for identity',
+        onclick: () => post('email_waterfall', {}, 'email_waterfall queued'),
+      }, '◈ email waterfall'));
+    }
+    if (String(e.etype) === 'person') {
+      actionButtons.push(h('button', {
+        class: 'btn btn-sm btn-primary', type: 'button',
+        title: 'investigate — the ordered pathway: anchors → name search → handle sweep → profile enrichment → identity scoring → pivots',
+        onclick: () => post('investigate', {}, 'investigate queued — anchors → names → handles → sweep → enrich → correlate → pivots'),
+      }, '◆ investigate'));
+      actionButtons.push(h('button', {
+        class: 'btn btn-sm', type: 'button',
+        title: 'person sweep only — derive handle candidates from the name and sweep each (sherlock+maigret)',
+        onclick: () => post('person_sweep', {}, 'person sweep queued — deriving candidates'),
+      }, '◆ person sweep'));
+      actionButtons.push(h('button', {
+        class: 'btn btn-sm', type: 'button',
+        title: 'GLM writes an investigation story — blurb lands above, the full piece becomes an article entity (1-3 min, thinking high)',
+        onclick: (ev: Event) => {
+          if (!caseId) { toast('no case selected', 'warn'); return; }
+          const btn = ev.currentTarget as HTMLButtonElement;
+          const original = btn.textContent ?? '✎ generate story';
+          btn.disabled = true;
+          btn.textContent = '⠋ story generating…';
+          const spin = window.setInterval(() => {
+            const frames = ['⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧', '⠇', '⠏'];
+            const i = (frames.indexOf(btn.textContent?.slice(0, 1) ?? '') + 1) % frames.length;
+            btn.textContent = `${frames[i]} story generating… (GLM 5.3 thinking)`;
+          }, 140);
+          window.dispatchEvent(new CustomEvent('nexus-story-busy', { detail: { name: e.label } }));
+          void guarded(api.generateStory(caseId, e.id).then((r) => {
+            void this.load(); // blurb box appears at the top
+            this.cb.graphChanged(); // article entity + gold has-story border
+            return r;
+          }), () => 'story generated — article added to the graph').finally(() => {
+            window.clearInterval(spin);
+            window.dispatchEvent(new CustomEvent('nexus-story-done', { detail: { name: e.label } }));
+            btn.disabled = false;
+            btn.textContent = original;
+          });
+        },
+      }, '✎ generate story'));
+    }
 
     return h('div', { class: 'field actions-field' },
       h('span', { class: 'panel-label' }, 'actions'),
@@ -381,9 +821,13 @@ export class Inspector {
    * (similarity meter + colored verdict + plain-language sentence), a
    * direction selector (who survives), and a guarded Merge button — disabled
    * for `distinct` unless "merge anyway" is ticked. Enter submits.
+   * `preselect` (suggestions block) picks the initial candidate.
    */
-  private openMergeModal(e: Entity): void {
-    const others = this.cb.entities().filter((x) => x.id !== e.id);
+  private openMergeModal(e: Entity, preselect?: Entity): void {
+    let others = this.cb.entities().filter((x) => x.id !== e.id);
+    if (preselect && preselect.id !== e.id && !others.some((o) => o.id === preselect.id)) {
+      others = [preselect, ...others];
+    }
     if (others.length === 0) { toast('no other entities to merge with', 'warn'); return; }
 
     const COPY: Record<string, { badge: string; cls: string; line: string }> = {
@@ -402,7 +846,9 @@ export class Inspector {
     };
 
     let direction: 'a' | 'b' = 'a'; // a = inspected entity survives
-    let candidate: Entity = others[0];
+    let candidate: Entity = preselect && others.some((o) => o.id === preselect.id)
+      ? preselect
+      : others[0];
     let seq = 0; // stale-response guard
     let lastVerdict: string | null = null;
 

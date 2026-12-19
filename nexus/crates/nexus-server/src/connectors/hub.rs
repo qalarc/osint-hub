@@ -1,28 +1,133 @@
-//! qalarc OSINT hub connector (verified — this repo's own backend).
+//! qalarc OSINT hub connector (this repo's own backend).
 //!
-//! `POST {hub}/api/scan {type:"multi", value, tools, options}` → 202
-//! `{job_id}` → poll `GET {hub}/api/jobs/{id}` → ingest results.
+//! `POST {hub}/api/scan {type, value, tools, options}` → 202 `{job_id}` →
+//! poll `GET {hub}/api/jobs/{id}` → ingest the job's ranked `hits`.
+//!
+//! Ingest model — every hit lands on the identifier it was found for:
+//! - username → one `social_profile` entity per (handle, platform), labelled
+//!   "{handle} @ {platform}", relation handle —has_profile→ profile, evidence
+//!   with tool + tier provenance. Confidence is the hub tier (two tools agree
+//!   > reliable platform > single tool > login wall).
+//! - email   → registrations + facts as evidence and attributes on the email.
+//! - phone   → number facts (carrier, country…) + registrations on the phone.
+//! - image   → pages hosting the image, as evidence on the image entity.
+//!
+//! Soft-404 hits (sites that answer 200 for any username) never become graph
+//! nodes: they stay on the identifier as 0.1-confidence evidence, so the graph
+//! draws connections that exist and the audit trail still shows what was
+//! dropped and why.
 
 use crate::connectors::IngestCounts;
 use crate::config::ConnectorCfg;
-use nexus_core::{EType, NewEntity, NewEvidence, NewEvent, NewRelation, Store};
+use nexus_core::{EType, Entity, NewEntity, NewEvidence, NewEvent, NewRelation, Store};
 use serde_json::{json, Value};
+use std::collections::HashMap;
 
 pub struct HubJob {
     pub id: String,
     pub status: String,
+    /// The name the analyst typed next to the handles (`value.name`) — context
+    /// the hub never scans for, but the person the handles belong to.
+    pub name: Option<String>,
     pub results: Vec<HubResult>,
+    /// Ranked, cross-tool merged hits (hub ≥ hits.py); derived from `results`
+    /// when the hub is older and sends only per-tool `found` lists.
+    pub hits: Vec<HubHit>,
 }
 
 #[derive(Debug, Clone)]
 pub struct HubResult {
     pub qtype: String,
+    pub qvalue: String,
     pub tool: String,
     pub status: String,
     pub found: Vec<(String, String)>, // (site, url)
-    pub info: Vec<(String, String)>,  // key facts (phoneinfoga)
+    pub info: Vec<(String, String)>,  // key facts + search pivots (phoneinfoga)
     pub error: Option<String>,
 }
+
+#[derive(Debug, Clone)]
+pub struct HubHit {
+    pub qtype: String,
+    pub qvalue: String,
+    pub site: String,
+    pub url: Option<String>,
+    pub host: String,
+    pub platform: String,
+    pub handle: Option<String>,
+    pub tools: Vec<String>,
+    pub tier: String,
+    pub reason: String,
+    /// What the hub's own page check saw: confirmed / up / gone / blocked / error.
+    pub check: Option<String>,
+}
+
+impl HubHit {
+    pub fn soft(&self) -> bool {
+        self.tier == "filtered"
+    }
+
+    /// The hub fetched the page and got a 404/410 — not an account any more (if it ever was).
+    pub fn gone(&self) -> bool {
+        self.check.as_deref() == Some("gone")
+    }
+
+    fn key(&self) -> String {
+        format!(
+            "{}|{}|{}",
+            self.qtype,
+            self.qvalue,
+            self.url.clone().unwrap_or_else(|| self.site.clone())
+        )
+    }
+}
+
+/// Existence confidence by hub tier.
+pub fn tier_conf(tier: &str) -> f64 {
+    match tier {
+        "verified" => 0.9,
+        "likely" => 0.7,
+        "single" => 0.5,
+        "weak" => 0.25,
+        _ => 0.1,
+    }
+}
+
+/// Hosts that answer "found" for any username — only used to tier hits when
+/// the hub sent no `hits` array. Mirrors backend/hits.py SOFT_HOSTS_SEED.
+const SOFT_HOSTS: &[&str] = &[
+    "7cups.com", "forums.envato.com", "tiktok.com", "f3.cool", "pychess.org",
+    "kongregate.com", "pling.com", "championat.com", "chaturbate.com", "spatial.io",
+    "aniworld.to", "memrise.com", "filmweb.pl", "fixya.com", "polymarket.com",
+];
+
+pub fn host_of(url: &str) -> String {
+    let rest = url.rsplit("://").next().unwrap_or(url);
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    let authority = authority.rsplit('@').next().unwrap_or("");
+    let host = authority.split(':').next().unwrap_or("").to_lowercase();
+    host.strip_prefix("www.").unwrap_or(&host).to_string()
+}
+
+/// Platform identity of a host: github.com, hub.docker.com → docker.com,
+/// forums.envato.com → envato.com. Suffix-aware for co.uk-style domains.
+pub fn reg_domain(host: &str) -> String {
+    const SECOND: &[&str] = &["co", "com", "org", "net", "gov", "ac", "edu", "or", "ne", "go", "gob", "mil"];
+    let parts: Vec<&str> = host.split('.').collect();
+    if parts.len() <= 2 {
+        return host.to_string();
+    }
+    let n = parts.len();
+    if SECOND.contains(&parts[n - 2]) && parts[n - 1].len() == 2 {
+        parts[n - 3..].join(".")
+    } else {
+        parts[n - 2..].join(".")
+    }
+}
+
+/// `has_profile` — handle → the profile it owns on a platform. Not in the
+/// contract's canonical set; report.rs has a sentence for it.
+pub const REL_HAS_PROFILE: &str = "has_profile";
 
 pub fn scan_kind_for_etype(etype: &str) -> &'static str {
     match etype {
@@ -33,11 +138,25 @@ pub fn scan_kind_for_etype(etype: &str) -> &'static str {
     }
 }
 
-fn tools_for(kind: &str) -> &'static [&'static str] {
+fn etype_for_qtype(qtype: &str) -> Option<EType> {
+    match qtype {
+        "username" => Some(EType::Username),
+        "phone" => Some(EType::Phone),
+        "email" => Some(EType::Email),
+        "image" => Some(EType::Image),
+        _ => None,
+    }
+}
+
+/// Tools the hub should run. A *fast* username pass is sherlock only: it is
+/// what a handle nobody vouched for (derived from a name) gets on its first
+/// sweep — maigret's 3000+ sites are minutes each, far too slow for guesses.
+fn tools_for(kind: &str, fast: bool) -> &'static [&'static str] {
     match kind {
         "email" => &["holehe"],
         "phone" => &["phoneinfoga", "ignorant"],
         "image" => &["revimg"],
+        _ if fast => &["sherlock"],
         _ => &["sherlock", "maigret"],
     }
 }
@@ -58,11 +177,7 @@ pub async fn health(http: &reqwest::Client, cfg: &ConnectorCfg) -> &'static str 
         .await
         .map(|r| r.status().is_success())
         .unwrap_or(false);
-    if ok {
-        "up"
-    } else {
-        "down"
-    }
+    if ok { "up" } else { "down" }
 }
 
 async fn post_scan(
@@ -70,14 +185,16 @@ async fn post_scan(
     cfg: &ConnectorCfg,
     kind: &str,
     value: &str,
+    fast: bool,
 ) -> Result<String, String> {
     let url = format!("{}/api/scan", cfg.hub_url.trim_end_matches('/'));
     // hub contract (backend/app.py): multi expects value:{username?,phone?,email?};
     // image is a single-type scan.
+    let tools = tools_for(kind, fast);
     let body = match kind {
-        "image" => json!({"type": "image", "value": value, "tools": tools_for(kind), "options": {}}),
+        "image" => json!({"type": "image", "value": value, "tools": tools, "options": {}}),
         k @ ("username" | "phone" | "email") => {
-            json!({"type": "multi", "value": {k: value}, "tools": tools_for(k), "options": {}})
+            json!({"type": "multi", "value": {k: value}, "tools": tools, "options": {}})
         }
         other => {
             return Err(format!("unsupported scan kind {other:?} (username|phone|email|image)"));
@@ -128,10 +245,37 @@ async fn poll_job<L: FnMut(&str)>(
                     .unwrap_or("unknown")
                     .to_string();
                 if status == "done" || status == "error" || status == "cancelled" {
+                    // the hub checks the top hit pages right after a scan closes
+                    // (a 404 demotes the hit) — give that a moment to land
+                    let mut v = v;
+                    let check_deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(30);
+                    let mut noted = false;
+                    while v.get("verify").and_then(|x| x.get("state")).and_then(|s| s.as_str()) == Some("pending")
+                        && tokio::time::Instant::now() < check_deadline
+                    {
+                        if !noted {
+                            log("hub is checking the top hit pages…");
+                            noted = true;
+                        }
+                        tokio::time::sleep(std::time::Duration::from_millis(1000)).await;
+                        match auth_headers(cfg, http.get(&url))
+                            .timeout(std::time::Duration::from_secs(15))
+                            .send()
+                            .await
+                        {
+                            Ok(r) if r.status().is_success() => {
+                                if let Ok(fresh) = r.json::<Value>().await {
+                                    v = fresh;
+                                }
+                            }
+                            _ => break,
+                        }
+                    }
                     return Ok(parse_job(&v));
                 }
-                if attempt.is_multiple_of(10) {
-                    log(&format!("hub job {job_id}: status={status}"));
+                // heartbeat only — the polls settle to 2s, so ~every 40s
+                if attempt.is_multiple_of(20) && attempt > 20 {
+                    log(&format!("hub job {job_id}: still {status}…"));
                 }
             }
             Ok(r) => log(&format!("hub poll HTTP {}", r.status())),
@@ -142,7 +286,7 @@ async fn poll_job<L: FnMut(&str)>(
     }
 }
 
-fn parse_job(v: &Value) -> HubJob {
+pub fn parse_job(v: &Value) -> HubJob {
     let mut results = Vec::new();
     if let Some(arr) = v.get("results").and_then(|r| r.as_array()) {
         for r in arr {
@@ -159,74 +303,240 @@ fn parse_job(v: &Value) -> HubJob {
                         .collect()
                 })
                 .unwrap_or_default();
+            // hub contract (backend/tools.py): {key, value | url}
             let info = r
                 .get("info")
                 .and_then(|f| f.as_array())
                 .map(|a| {
                     a.iter()
                         .filter_map(|kv| {
-                            let k = kv.get("k").and_then(|s| s.as_str())?;
-                            let val = kv.get("v").and_then(|s| s.as_str()).unwrap_or("");
+                            let k = kv
+                                .get("key")
+                                .or_else(|| kv.get("k"))
+                                .and_then(|s| s.as_str())?;
+                            let val = ["value", "url", "v"]
+                                .iter()
+                                .filter_map(|f| kv.get(f).and_then(|s| s.as_str()))
+                                .next()
+                                .unwrap_or("");
                             Some((k.to_string(), val.to_string()))
                         })
                         .collect()
                 })
                 .unwrap_or_default();
+            let qtype = r.get("qtype").and_then(|s| s.as_str()).unwrap_or("unknown").to_string();
+            let job_qvalue = match v.get("value") {
+                Some(Value::String(s)) => Some(s.clone()),
+                Some(Value::Object(m)) => m.get(&qtype).and_then(|x| x.as_str()).map(String::from),
+                _ => None,
+            };
             results.push(HubResult {
-                qtype: r
-                    .get("qtype")
+                qtype: qtype.clone(),
+                qvalue: r
+                    .get("qvalue")
                     .and_then(|s| s.as_str())
-                    .unwrap_or("unknown")
-                    .to_string(),
-                tool: r
-                    .get("tool")
-                    .and_then(|s| s.as_str())
-                    .unwrap_or("hub")
-                    .to_string(),
-                status: r
-                    .get("status")
-                    .and_then(|s| s.as_str())
-                    .unwrap_or("unknown")
-                    .to_string(),
+                    .map(String::from)
+                    .or(job_qvalue)
+                    .unwrap_or_default(),
+                tool: r.get("tool").and_then(|s| s.as_str()).unwrap_or("hub").to_string(),
+                status: r.get("status").and_then(|s| s.as_str()).unwrap_or("unknown").to_string(),
                 found,
                 info,
-                error: r
-                    .get("error")
-                    .and_then(|s| s.as_str())
-                    .map(String::from),
+                error: r.get("error").and_then(|s| s.as_str()).map(String::from),
             });
         }
     }
+    let hits = parse_hits(v, &results);
     HubJob {
-        id: v
-            .get("id")
+        id: v.get("id").and_then(|s| s.as_str()).unwrap_or("unknown").to_string(),
+        status: v.get("status").and_then(|s| s.as_str()).unwrap_or("unknown").to_string(),
+        name: v
+            .get("value")
+            .and_then(|value| value.get("name"))
             .and_then(|s| s.as_str())
-            .unwrap_or("unknown")
-            .to_string(),
-        status: v
-            .get("status")
-            .and_then(|s| s.as_str())
-            .unwrap_or("unknown")
-            .to_string(),
+            .map(str::trim)
+            .filter(|n| !n.is_empty())
+            .map(String::from),
         results,
+        hits,
     }
 }
 
-fn qtype_to_etype(qtype: &str) -> Option<EType> {
-    match qtype {
-        "username" => Some(EType::Username),
-        "phone" => Some(EType::Phone),
-        "email" => Some(EType::Email),
-        "image" => Some(EType::Image),
-        _ => None,
+/// A hub job that carries a subject name (`value.name`) → the person in the
+/// case, with every handle the job swept hung off it as analyst-provided. A
+/// person of that name already in the case is reused.
+pub fn attach_name(store: &Store, case_id: &str, job: &HubJob) -> Result<Option<Entity>, String> {
+    let Some(name) = job.name.as_deref() else {
+        return Ok(None);
+    };
+    let person = match store
+        .list_entities(case_id)
+        .map_err(|e| e.to_string())?
+        .into_iter()
+        .find(|e| {
+            e.etype.as_str() == "person"
+                && (crate::connectors::enrich::same_person_name(&e.label, name)
+                    || nexus_core::similarity(&e.label, name) > 0.93)
+        }) {
+        Some(p) => p,
+        None => {
+            let out = store
+                .add_entity(
+                    case_id,
+                    NewEntity::new(EType::Person, name)
+                        .with_confidence(1.0)
+                        .with_data(json!({"via": "hub", "hub_job": job.id})),
+                )
+                .map_err(|e| e.to_string())?;
+            let _ = store.render_doc(&out.entity.id);
+            out.entity
+        }
+    };
+    let mut seen: Vec<&str> = Vec::new();
+    for r in &job.results {
+        if r.qtype != "username" || r.qvalue.is_empty() || seen.contains(&r.qvalue.as_str()) {
+            continue;
+        }
+        seen.push(&r.qvalue);
+        let handle = match subject_entity(store, case_id, None, "username", &r.qvalue)? {
+            h if h.data.get("origin").is_some() => h,
+            h => {
+                let mut data = h.data.clone();
+                if let Some(o) = data.as_object_mut() {
+                    o.insert("origin".into(), json!("provided"));
+                    o.insert("derived_from".into(), json!(person.label));
+                }
+                store
+                    .update_entity(
+                        &h.id,
+                        nexus_core::EntityPatch { label: None, data: Some(data), pinned: None, confidence: None },
+                    )
+                    .map_err(|e| e.to_string())?
+            }
+        };
+        let linked = store
+            .list_entity_relations(&person.id)
+            .map_err(|e| e.to_string())?
+            .iter()
+            .any(|x| x.src == person.id && x.dst == handle.id && x.rel == "uses");
+        if !linked {
+            store
+                .add_relation(
+                    NewRelation::new(case_id, &person.id, &handle.id, "uses")
+                        .with_confidence(crate::connectors::identity::base_confidence("provided"))
+                        .with_source("hub")
+                        .with_evidence(json!({"origin": "provided", "of": person.label})),
+                )
+                .map_err(|e| e.to_string())?;
+        }
     }
+    Ok(Some(person))
+}
+
+/// Parse a job snapshot into ranked hits. A hub running hits.py sends `hits`;
+/// an older one sends only per-tool `found` lists, which are merged here by
+/// (platform, handle) and tiered with the static soft-404 seed.
+pub fn parse_hits(v: &Value, results: &[HubResult]) -> Vec<HubHit> {
+    let mut out: Vec<HubHit> = Vec::new();
+    if let Some(arr) = v.get("hits").and_then(|h| h.as_array()) {
+        for h in arr {
+            if !h.is_object() {
+                continue;
+            }
+            let url = h.get("url").and_then(|u| u.as_str()).filter(|u| !u.is_empty()).map(String::from);
+            let host = h
+                .get("host")
+                .and_then(|s| s.as_str())
+                .map(String::from)
+                .or_else(|| url.as_deref().map(host_of))
+                .unwrap_or_default();
+            let platform = h
+                .get("platform")
+                .and_then(|s| s.as_str())
+                .filter(|s| !s.is_empty())
+                .map(String::from)
+                .unwrap_or_else(|| reg_domain(&host));
+            let tier = h.get("tier").and_then(|s| s.as_str()).unwrap_or("single").to_string();
+            out.push(HubHit {
+                qtype: h.get("qtype").and_then(|s| s.as_str()).unwrap_or("username").to_string(),
+                qvalue: h.get("qvalue").and_then(|s| s.as_str()).unwrap_or("").to_string(),
+                site: h.get("site").and_then(|s| s.as_str()).unwrap_or("").to_string(),
+                host,
+                platform,
+                handle: h.get("handle").and_then(|s| s.as_str()).map(String::from),
+                url,
+                tools: h
+                    .get("tools")
+                    .and_then(|t| t.as_array())
+                    .map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect())
+                    .unwrap_or_default(),
+                tier,
+                reason: h.get("reason").and_then(|s| s.as_str()).unwrap_or("").to_string(),
+                check: h.get("check").and_then(|c| c.get("state")).and_then(|s| s.as_str()).map(String::from),
+            });
+        }
+        return out;
+    }
+
+    let mut keys: Vec<String> = Vec::new();
+    for r in results {
+        for (site, url) in &r.found {
+            let host = if url.is_empty() { String::new() } else { host_of(url) };
+            let platform = if url.is_empty() { String::new() } else { reg_domain(&host) };
+            let handle_present = !url.is_empty()
+                && !r.qvalue.is_empty()
+                && (url.to_lowercase().contains(&format!("/{}/", r.qvalue.to_lowercase()))
+                    || url.to_lowercase().contains(&format!("/@{}/", r.qvalue.to_lowercase()))
+                    || host.starts_with(&format!("{}.", r.qvalue.to_lowercase())));
+            let key = if handle_present {
+                format!("{}|{}", r.qtype, platform)
+            } else {
+                format!("{}|{}", r.qtype, url)
+            };
+            if let Some(pos) = keys.iter().position(|k| *k == key) {
+                if !out[pos].tools.contains(&r.tool) {
+                    out[pos].tools.push(r.tool.clone());
+                }
+                continue;
+            }
+            keys.push(key);
+            let soft = !host.is_empty()
+                && SOFT_HOSTS.iter().any(|s| host == *s || host.ends_with(&format!(".{s}")));
+            let tools = vec![r.tool.clone()];
+            out.push(HubHit {
+                qtype: r.qtype.clone(),
+                qvalue: r.qvalue.clone(),
+                site: site.clone(),
+                url: if url.is_empty() { None } else { Some(url.clone()) },
+                host,
+                platform,
+                handle: if url.is_empty() { None } else { Some(r.qvalue.clone()) },
+                tools,
+                tier: if soft { "filtered".into() } else { "single".into() },
+                reason: if soft {
+                    "answers 200 for any username (soft-404 seed)".into()
+                } else {
+                    "single tool".into()
+                },
+                check: None,
+            });
+        }
+    }
+    // corroboration from a legacy hub: two tools agreeing = verified
+    for h in out.iter_mut() {
+        if !h.soft() && h.tools.len() >= 2 {
+            h.tier = "verified".into();
+            h.reason = format!("confirmed by {} tools", h.tools.len());
+        }
+    }
+    out
 }
 
 fn truncate(s: &str, n: usize) -> String {
     s.chars().take(n).collect()
 }
 
-/// Run a multi-scan and ingest everything into the case.
+/// Run a scan and ingest everything into the case.
 #[allow(clippy::too_many_arguments)]
 pub async fn scan_and_ingest(
     http: &reqwest::Client,
@@ -237,129 +547,529 @@ pub async fn scan_and_ingest(
     kind: &str,
     value: &str,
     jev_gate: bool,
+    fast: bool,
     mut log: impl FnMut(&str),
 ) -> Result<(String, IngestCounts), String> {
     if kind == "username" && value.split_whitespace().count() > 1 {
         return Err(
-            "username scans need a single handle (no spaces). For full names use              ▶ openplanter research or ▶ web pivots instead — or add the person's              username as its own entity."
+            "username scans need a single handle (no spaces). For a person's name add a person \
+             entity and run ◆ investigate — it derives and discovers handles from the name."
                 .into(),
         );
     }
-    let job_id = post_scan(http, cfg, kind, value).await?;
-    log(&format!("hub job {job_id} queued for {kind} “{value}”"));
+    let job_id = post_scan(http, cfg, kind, value, fast).await?;
+    log(&format!(
+        "hub job {job_id} queued for {kind} “{value}”{}",
+        if fast { " (fast pass)" } else { "" }
+    ));
     let job = poll_job(http, cfg, &job_id, &mut log).await?;
+
+    // optional calibrated noise gate — FLAG, never drop
+    let mut flags: HashMap<String, String> = HashMap::new();
+    if jev_gate && crate::connectors::jev::key_present(cfg) {
+        let mut checked = 0;
+        for hit in &job.hits {
+            if hit.soft() || hit.url.is_none() || hit.qtype != "username" || checked >= 40 {
+                continue;
+            }
+            checked += 1;
+            let state = format!(
+                "OSINT username scan hit. Tool(s): {}. Site: {}. URL: {}. Searched value: “{}”.",
+                hit.tools.join(", "),
+                hit.site,
+                hit.url.clone().unwrap_or_default(),
+                hit.qvalue
+            );
+            match crate::connectors::jev::noul(
+                http,
+                cfg,
+                &state,
+                "Is this likely a GENUINE profile/account match (not a coincidental or false hit)?",
+            )
+            .await
+            {
+                Ok((false, conf)) => {
+                    let note = format!("jev gate flagged (conf {conf:.2}) — verify manually");
+                    log(&format!("jev gate flagged {}: {note}", hit.site));
+                    flags.insert(hit.key(), note);
+                }
+                Ok((true, _)) => {}
+                Err(e) => {
+                    log(&format!("jev gate unavailable ({e})"));
+                    break;
+                }
+            }
+        }
+    }
+
+    ingest_job(store, case_id, target, &job, &flags, &mut log)
+}
+
+/// Ingest a finished hub job snapshot (live scan or an imported job).
+pub fn ingest_job(
+    store: &Store,
+    case_id: &str,
+    target: Option<&nexus_core::Entity>,
+    job: &HubJob,
+    flags: &HashMap<String, String>,
+    mut log: impl FnMut(&str),
+) -> Result<(String, IngestCounts), String> {
     let mut counts = IngestCounts::default();
-
-    for res in &job.results {
-        if let Some(err) = &res.error {
-            log(&format!("hub {}/{} error: {}", res.tool, res.qtype, truncate(err, 120)));
+    // every (qtype, qvalue) the job says something about
+    let mut subjects: Vec<(String, String)> = Vec::new();
+    for h in &job.hits {
+        if !subjects.iter().any(|(t, v)| *t == h.qtype && *v == h.qvalue) {
+            subjects.push((h.qtype.clone(), h.qvalue.clone()));
         }
-        let Some(hit_etype) = qtype_to_etype(&res.qtype) else {
-            continue;
+    }
+    for r in &job.results {
+        if !r.found.is_empty() || !r.info.is_empty() {
+            if !subjects.iter().any(|(t, v)| *t == r.qtype && *v == r.qvalue) {
+                subjects.push((r.qtype.clone(), r.qvalue.clone()));
+            }
+        }
+    }
+    if subjects.is_empty() {
+        for r in &job.results {
+            if let Some(err) = &r.error {
+                log(&format!("hub {}/{} error: {}", r.tool, r.qtype, truncate(err, 120)));
+            }
+        }
+        return Ok(("hub returned nothing for this subject".into(), counts));
+    }
+
+    let mut summaries = Vec::new();
+    for (qtype, qvalue) in &subjects {
+        let subject = subject_entity(store, case_id, target, qtype, qvalue)?;
+        let hits: Vec<&HubHit> = job.hits.iter().filter(|h| &h.qtype == qtype && &h.qvalue == qvalue).collect();
+        let results: Vec<&HubResult> = job.results.iter().filter(|r| &r.qtype == qtype && &r.qvalue == qvalue).collect();
+        let summary = match qtype.as_str() {
+            "username" => ingest_username(store, case_id, &subject, &hits, flags, job, &mut counts)?,
+            "email" => ingest_email(store, case_id, &subject, &hits, &results, job, &mut counts)?,
+            "phone" => ingest_phone(store, case_id, &subject, &hits, &results, job, &mut counts)?,
+            "image" => ingest_image(store, case_id, &subject, &hits, job, &mut counts)?,
+            other => format!("unsupported scan kind {other}"),
         };
-        let tool_hits = res.found.len();
-        for (site, url) in &res.found {
-            // optional calibrated noise gate — FLAG, never drop
-            let mut confidence = 0.9f64;
-            let mut note = String::new();
-            if jev_gate && crate::connectors::jev::key_present(cfg) {
-                let state = format!(
-                    "OSINT username scan hit. Tool: {}. Site: {}. URL: {url}. Searched value: “{value}”.",
-                    res.tool, site
-                );
-                match crate::connectors::jev::noul(
-                    http,
-                    cfg,
-                    &state,
-                    "Is this likely a GENUINE profile/account match (not a coincidental or false hit)?",
-                )
-                .await
-                {
-                    Ok((yes, conf)) => {
-                        if !yes {
-                            confidence = 0.5;
-                            note = format!("jev gate flagged (conf {conf:.2}) — verify manually");
-                            log(&format!("jev gate flagged {site}: {note}"));
-                        }
-                    }
-                    Err(e) => log(&format!("jev gate unavailable ({e})")),
-                }
-            }
-
-            // entity (dedup via normalized key)
-            let outcome = store
-                .add_entity(
-                    case_id,
-                    NewEntity::new(hit_etype, site)
-                        .with_confidence(confidence)
-                        .with_data(json!({"platform": site, "url": url, "scan_value": value})),
-                )
-                .map_err(|e| e.to_string())?;
-            let hit_id = outcome.entity.id.clone();
-            if !outcome.deduplicated {
-                counts.entities += 1;
-            }
-
-            // relation from the scanned target (when in-case)
-            if let Some(t) = target {
-                if store
-                    .add_relation(
-                        NewRelation::new(case_id, &t.id, &hit_id, "uses")
-                            .with_confidence(confidence)
-                            .with_source(format!("hub:{}", res.tool))
-                            .with_evidence(json!({"title": format!("{}: {}", res.tool, site), "url": url})),
-                    )
-                    .is_ok()
-                {
-                    counts.relations += 1;
-                }
-            }
-
-            // evidence
-            let ev = store
-                .add_evidence(
-                    NewEvidence::new(case_id, &hit_id, "tool_result")
-                        .with_title(format!("{}: {}", res.tool, site))
-                        .with_url(url)
-                        .with_snippet(note.as_str())
-                        .with_raw(json!({"tool": res.tool, "site": site, "qtype": res.qtype, "job": job.id}))
-                        .with_confidence(confidence),
-                )
-                .map_err(|e| e.to_string())?;
-            counts.evidence += 1;
-            let _ = ev;
-        }
-
-        // phoneinfoga-style key facts → target entity data (only new keys)
-        if !res.info.is_empty() {
-            if let Some(t) = target {
-                if let Ok(Some(mut ent)) = store.get_entity(&t.id) {
-                    if let Some(obj) = ent.data.as_object_mut() {
-                        for (k, v) in &res.info {
-                            obj.entry(k.clone()).or_insert(json!(v));
-                        }
-                    }
-                    let _ = store.update_entity(
-                        &t.id,
-                        nexus_core::EntityPatch {
-                            label: None,
-                            data: Some(ent.data.clone()),
-                            pinned: None,
-                            confidence: None,
-                        },
-                    );
-                }
+        for r in &results {
+            if let Some(err) = &r.error {
+                log(&format!("hub {}/{} error: {}", r.tool, r.qtype, truncate(err, 120)));
             }
         }
-
+        log(&format!("{qtype} “{qvalue}”: {summary}"));
+        summaries.push(format!("{qvalue}: {summary}"));
         let _ = store.add_timeline(
-            NewEvent::new(case_id, "scan", format!("hub scan {}: {tool_hits} hits", res.tool))
-                .with_entity(if let Some(t) = target { t.id.clone() } else { String::new() })
-                .with_detail(json!({"tool": res.tool, "qtype": res.qtype, "hits": tool_hits}))
+            NewEvent::new(case_id, "scan", format!("hub scan {qtype} “{qvalue}”"))
+                .with_entity(subject.id.clone())
+                .with_detail(json!({"qtype": qtype, "summary": summary, "job": job.id}))
                 .with_source("hub"),
         );
     }
+    Ok((summaries.join("; "), counts))
+}
 
-    let total: usize = job.results.iter().map(|r| r.found.len()).sum();
-    Ok((format!("{total} sites hit across {} tool results", job.results.len()), counts))
+/// The in-case entity a subject belongs to: the scan target when it matches,
+/// else an existing identifier, else a freshly created one.
+fn subject_entity(
+    store: &Store,
+    case_id: &str,
+    target: Option<&Entity>,
+    qtype: &str,
+    qvalue: &str,
+) -> Result<Entity, String> {
+    if let Some(t) = target {
+        // older hubs omit qvalue on results — the scan target IS the subject
+        if qvalue.is_empty() || t.label.eq_ignore_ascii_case(qvalue) {
+            return Ok(t.clone());
+        }
+    }
+    let etype = etype_for_qtype(qtype).ok_or_else(|| format!("unsupported scan kind {qtype:?}"))?;
+    if let Some(e) = store
+        .find_entity(case_id, etype.as_str(), qvalue)
+        .map_err(|e| e.to_string())?
+    {
+        return Ok(e);
+    }
+    let out = store
+        .add_entity(
+            case_id,
+            NewEntity::new(etype, qvalue)
+                .with_confidence(1.0)
+                .with_data(json!({"scanned": true, "via": "hub"})),
+        )
+        .map_err(|e| e.to_string())?;
+    let _ = store.render_doc(&out.entity.id);
+    Ok(out.entity)
+}
+
+/// Evidence once per (subject, url, title) — rescans must not pile up rows.
+fn add_evidence_once(
+    store: &Store,
+    case_id: &str,
+    subject: &str,
+    kind: &str,
+    title: &str,
+    url: Option<&str>,
+    snippet: &str,
+    raw: Value,
+    confidence: f64,
+) -> Result<bool, String> {
+    let existing = store.list_evidence(subject).map_err(|e| e.to_string())?;
+    if existing
+        .iter()
+        .any(|e| e.title.as_deref() == Some(title) && e.url.as_deref() == url)
+    {
+        return Ok(false);
+    }
+    let mut new = NewEvidence::new(case_id, subject, kind)
+        .with_title(title)
+        .with_snippet(snippet)
+        .with_raw(raw)
+        .with_confidence(confidence);
+    if let Some(u) = url {
+        new = new.with_url(u);
+    }
+    store.add_evidence(new).map_err(|e| e.to_string())?;
+    Ok(true)
+}
+
+fn ingest_username(
+    store: &Store,
+    case_id: &str,
+    handle: &Entity,
+    hits: &[&HubHit],
+    flags: &HashMap<String, String>,
+    job: &HubJob,
+    counts: &mut IngestCounts,
+) -> Result<String, String> {
+    let mut kept = 0usize;
+    let mut filtered = 0usize;
+    let mut tiers: HashMap<&str, usize> = HashMap::new();
+    for hit in hits {
+        let Some(url) = hit.url.as_deref().filter(|u| !u.is_empty()) else {
+            continue;
+        };
+        // soft-404s answer "found" for anyone; a page the hub saw gone is no
+        // account — both stay as evidence on the handle, never as profile nodes
+        if hit.soft() || hit.gone() {
+            filtered += 1;
+            let title = if hit.soft() {
+                format!("soft-404 filtered: {}", hit.site)
+            } else {
+                format!("page gone (404): {}", hit.site)
+            };
+            let mut raw = json!({"tools": hit.tools, "job": job.id, "handle": hit.qvalue});
+            if hit.soft() {
+                raw["soft"] = json!(true);
+            } else {
+                raw["page_check"] = json!("gone");
+            }
+            add_evidence_once(
+                store, case_id, &handle.id, "tool_result",
+                &title, Some(url),
+                &format!("{} — {}", hit.reason, hit.tools.join("+")),
+                raw,
+                0.1,
+            )?;
+            counts.filtered += 1;
+            continue;
+        }
+        let handle_name = hit.handle.clone().unwrap_or_else(|| handle.label.clone());
+        let platform = if hit.platform.is_empty() { hit.host.clone() } else { hit.platform.clone() };
+        let label = format!("{handle_name} @ {platform}");
+        let mut confidence = tier_conf(&hit.tier);
+        // the hub itself saw the page: a confirmed page is firmer than any tool's claim
+        if hit.check.as_deref() == Some("confirmed") {
+            confidence = confidence.max(0.85);
+        }
+        let mut note = hit.reason.clone();
+        if let Some(flag) = flags.get(&hit.key()) {
+            confidence = confidence.min(0.5);
+            note = flag.clone();
+        }
+        *tiers.entry(hit.tier.as_str()).or_insert(0) += 1;
+
+        let outcome = store
+            .add_entity(
+                case_id,
+                NewEntity::new(EType::SocialProfile, &label)
+                    .with_confidence(confidence)
+                    .with_data(json!({
+                        "platform": platform, "host": hit.host, "url": url,
+                        "username": handle_name, "scan_value": hit.qvalue,
+                        "tools": hit.tools, "tier": hit.tier, "source": "hub",
+                        "page_check": hit.check,
+                    })),
+            )
+            .map_err(|e| e.to_string())?;
+        let profile = outcome.entity;
+        if !outcome.deduplicated {
+            counts.entities += 1;
+        }
+
+        // handle —has_profile→ profile (one edge per pair)
+        let linked = store
+            .list_entity_relations(&handle.id)
+            .map_err(|e| e.to_string())?
+            .iter()
+            .any(|r| r.dst == profile.id && r.rel == REL_HAS_PROFILE);
+        if !linked {
+            store
+                .add_relation(
+                    NewRelation::new(case_id, &handle.id, &profile.id, REL_HAS_PROFILE)
+                        .with_confidence(confidence)
+                        .with_source(format!("hub:{}", hit.tools.join("+")))
+                        .with_evidence(json!({
+                            "title": format!("{}: {}", hit.tools.join("+"), hit.site), "url": url,
+                        })),
+                )
+                .map_err(|e| e.to_string())?;
+            counts.relations += 1;
+        }
+
+        if add_evidence_once(
+            store, case_id, &profile.id, "tool_result",
+            &format!("{}: {}", hit.tools.join("+"), hit.site), Some(url), &note,
+            json!({"tools": hit.tools, "tier": hit.tier, "job": job.id, "handle": hit.qvalue}),
+            confidence,
+        )? {
+            counts.evidence += 1;
+        }
+        kept += 1;
+    }
+    let mut parts: Vec<String> = tiers
+        .iter()
+        .map(|(t, n)| format!("{n} {t}"))
+        .collect();
+    parts.sort();
+    let mut summary = format!("{} profile{}", kept, if kept == 1 { "" } else { "s" });
+    if !parts.is_empty() {
+        summary.push_str(&format!(" ({})", parts.join(", ")));
+    }
+    if filtered > 0 {
+        summary.push_str(&format!(" · {filtered} soft-404 filtered"));
+    }
+    // stamp the handle: a rescan decision reads this, nothing else (evidence
+    // from other sources must not make a handle look swept)
+    let mut data = handle.data.clone();
+    if let Some(o) = data.as_object_mut() {
+        o.insert("swept_at".into(), json!(nexus_core::now_iso()));
+        o.insert("sweep_job".into(), json!(job.id));
+    }
+    let _ = store.update_entity(&handle.id, nexus_core::EntityPatch {
+        label: None, data: Some(data), pinned: None, confidence: None,
+    });
+    Ok(summary)
+}
+
+fn ingest_email(
+    store: &Store,
+    case_id: &str,
+    email: &Entity,
+    hits: &[&HubHit],
+    results: &[&HubResult],
+    job: &HubJob,
+    counts: &mut IngestCounts,
+) -> Result<String, String> {
+    let mut registrations: Vec<String> = Vec::new();
+    // pre-existing registrations survive the merge
+    if let Some(prev) = email.data.get("registrations").and_then(|r| r.as_array()) {
+        registrations.extend(prev.iter().filter_map(|x| x.as_str().map(String::from)));
+    }
+    let mut profiles = 0usize;
+    for hit in hits {
+        match hit.url.as_deref().filter(|u| !u.is_empty()) {
+            // a profile page tied to the address (gravatar-style accounts)
+            Some(url) => {
+                let platform = if hit.platform.is_empty() { hit.host.clone() } else { hit.platform.clone() };
+                let outcome = store
+                    .add_entity(
+                        case_id,
+                        NewEntity::new(EType::SocialProfile, &format!("{} @ {}", hit.handle.clone().unwrap_or_else(|| email.label.clone()), platform))
+                            .with_confidence(tier_conf(&hit.tier))
+                            .with_data(json!({"platform": platform, "host": hit.host, "url": url, "email": hit.qvalue, "source": "hub"})),
+                    )
+                    .map_err(|e| e.to_string())?;
+                if !outcome.deduplicated {
+                    counts.entities += 1;
+                }
+                let linked = store
+                    .list_entity_relations(&email.id)
+                    .map_err(|e| e.to_string())?
+                    .iter()
+                    .any(|r| r.dst == outcome.entity.id);
+                if !linked {
+                    store
+                        .add_relation(
+                            NewRelation::new(case_id, &email.id, &outcome.entity.id, "uses")
+                                .with_confidence(0.8)
+                                .with_source(format!("hub:{}", hit.tools.join("+"))),
+                        )
+                        .map_err(|e| e.to_string())?;
+                    counts.relations += 1;
+                }
+                profiles += 1;
+            }
+            // holehe: "this address is registered on {site}"
+            None => {
+                let site = hit.site.trim().to_string();
+                if site.is_empty() {
+                    continue;
+                }
+                let key = site.to_lowercase();
+                if !registrations.iter().any(|r| r.eq_ignore_ascii_case(&key)) {
+                    registrations.push(key);
+                }
+                if add_evidence_once(
+                    store, case_id, &email.id, "tool_result",
+                    &format!("{}: registered on {}", hit.tools.join("+"), site), None,
+                    "account exists for this address (password-reset flow)",
+                    json!({"tools": hit.tools, "registration": site, "job": job.id}),
+                    0.8,
+                )? {
+                    counts.evidence += 1;
+                }
+            }
+        }
+    }
+    if !registrations.is_empty() {
+        let mut data = email.data.clone();
+        if let Some(obj) = data.as_object_mut() {
+            obj.insert("registrations".into(), json!(registrations));
+        }
+        let _ = store.update_entity(&email.id, nexus_core::EntityPatch {
+            label: None, data: Some(data), pinned: None, confidence: None,
+        });
+    }
+    let _ = results;
+    let n = registrations.len();
+    let mut summary = format!("{n} registration{}", if n == 1 { "" } else { "s" });
+    if profiles > 0 {
+        summary.push_str(&format!(" · {profiles} profile{}", if profiles == 1 { "" } else { "s" }));
+    }
+    Ok(summary)
+}
+
+fn ingest_phone(
+    store: &Store,
+    case_id: &str,
+    phone: &Entity,
+    hits: &[&HubHit],
+    results: &[&HubResult],
+    job: &HubJob,
+    counts: &mut IngestCounts,
+) -> Result<String, String> {
+    let mut facts = 0usize;
+    let mut pivots = 0usize;
+    let mut registrations: Vec<String> = Vec::new();
+    if let Some(prev) = phone.data.get("registrations").and_then(|r| r.as_array()) {
+        registrations.extend(prev.iter().filter_map(|x| x.as_str().map(String::from)));
+    }
+    let mut data = phone.data.clone();
+    // phoneinfoga: key facts ("Carrier: …") + search-pivot links ("URL: https://…")
+    for r in results {
+        for (key, val) in &r.info {
+            if val.starts_with("http") {
+                if add_evidence_once(
+                    store, case_id, &phone.id, "tool_result",
+                    &format!("{}: {}", r.tool, key), Some(val), "search pivot",
+                    json!({"tool": r.tool, "job": job.id}),
+                    0.6,
+                )? {
+                    counts.evidence += 1;
+                    pivots += 1;
+                }
+            } else {
+                if let Some(obj) = data.as_object_mut() {
+                    obj.insert(key.clone(), json!(val));
+                }
+                if add_evidence_once(
+                    store, case_id, &phone.id, "tool_result",
+                    &format!("{}: {}", r.tool, key), None, val,
+                    json!({"tool": r.tool, "job": job.id}),
+                    0.8,
+                )? {
+                    counts.evidence += 1;
+                    facts += 1;
+                }
+            }
+        }
+    }
+    // ignorant: "phone number found on {site}"
+    for hit in hits {
+        let site = hit.site.split(':').next().unwrap_or(&hit.site).trim().to_string();
+        if site.is_empty() {
+            continue;
+        }
+        if !registrations.iter().any(|r| r.eq_ignore_ascii_case(&site)) {
+            registrations.push(site.clone());
+        }
+        if add_evidence_once(
+            store, case_id, &phone.id, "tool_result",
+            &format!("{}: registered on {}", hit.tools.join("+"), site), None,
+            "phone number registered on this platform",
+            json!({"tools": hit.tools, "registration": site, "job": job.id}),
+            0.7,
+        )? {
+            counts.evidence += 1;
+        }
+    }
+    if !registrations.is_empty() {
+        if let Some(obj) = data.as_object_mut() {
+            obj.insert("registrations".into(), json!(registrations));
+        }
+    }
+    let _ = store.update_entity(&phone.id, nexus_core::EntityPatch {
+        label: None, data: Some(data), pinned: None, confidence: None,
+    });
+    let carrier = phone_carrier(store, &phone.id);
+    let mut parts = Vec::new();
+    if let Some(c) = carrier {
+        parts.push(format!("carrier {c}"));
+    }
+    parts.push(format!("{facts} fact{}", if facts == 1 { "" } else { "s" }));
+    if !registrations.is_empty() {
+        parts.push(format!("{} registration{}", registrations.len(), if registrations.len() == 1 { "" } else { "s" }));
+    }
+    if pivots > 0 {
+        parts.push(format!("{pivots} search pivot{}", if pivots == 1 { "" } else { "s" }));
+    }
+    Ok(parts.join(" · "))
+}
+
+fn phone_carrier(store: &Store, phone_id: &str) -> Option<String> {
+    store
+        .get_entity(phone_id)
+        .ok()
+        .flatten()
+        .and_then(|e| {
+            e.data
+                .get("Carrier")
+                .or_else(|| e.data.get("carrier"))
+                .and_then(|c| c.as_str().map(String::from))
+        })
+}
+
+fn ingest_image(
+    store: &Store,
+    case_id: &str,
+    image: &Entity,
+    hits: &[&HubHit],
+    job: &HubJob,
+    counts: &mut IngestCounts,
+) -> Result<String, String> {
+    let mut pages = 0usize;
+    for hit in hits {
+        let Some(url) = hit.url.as_deref() else { continue };
+        if add_evidence_once(
+            store, case_id, &image.id, "tool_result",
+            &format!("{}: {}", hit.tools.join("+"), hit.site), Some(url),
+            &hit.reason,
+            json!({"tools": hit.tools, "job": job.id}),
+            0.6,
+        )? {
+            counts.evidence += 1;
+            pages += 1;
+        }
+    }
+    Ok(format!("{pages} page{} hosting this image", if pages == 1 { "" } else { "s" }))
 }

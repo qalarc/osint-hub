@@ -8,6 +8,8 @@ use std::sync::{Arc, RwLock};
 
 pub struct AppState {
     pub store: Store,
+    /// Per-boot salt for anonymous session hashing (usage analytics).
+    pub salt: String,
     pub cfg: Config,
     pub overlay: Arc<RwLock<ConnectorCfg>>,
     pub bus: Bus,
@@ -90,12 +92,19 @@ pub async fn init_state(cfg: Config) -> Arc<AppState> {
     let (engine, rx) = TaskEngine::new();
     let state = Arc::new(AppState {
         store,
+        salt: nexus_core::new_id("salt")[2..18].to_string(),
         cfg,
         overlay,
         bus,
         http,
         tasks: engine,
     });
+
+    // diff-monitor scheduler (nightly sweeps → new-hit alerts)
+    {
+        let st = state.clone();
+        tokio::spawn(async move { crate::monitors::scheduler(st).await; });
+    }
 
     // task dispatcher: up to 2 connector tasks run concurrently
     let sem = Arc::new(tokio::sync::Semaphore::new(2));
@@ -124,6 +133,6 @@ pub async fn serve(cfg: Config) -> anyhow::Result<()> {
     let router = build_router(state);
     let listener = tokio::net::TcpListener::bind(("127.0.0.1", port)).await?;
     tracing::info!("nexus-server listening on http://127.0.0.1:{port}");
-    axum::serve(listener, router).await?;
+    axum::serve(listener, router.into_make_service_with_connect_info::<std::net::SocketAddr>()).await?;
     Ok(())
 }

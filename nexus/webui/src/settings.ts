@@ -63,7 +63,7 @@ export function openSettingsModal(
   }) as HTMLInputElement;
   const tokenIn = h('input', {
     class: 'input', type: 'password', value: storedToken(),
-    placeholder: 'bearer token if NEXUS_TOKEN gate is on (optional)',
+    placeholder: 'access token — search is private without it',
     spellcheck: 'false', autocomplete: 'off',
   }) as HTMLInputElement;
 
@@ -90,31 +90,39 @@ export function openSettingsModal(
         apiBaseIn,
       ),
       h('label', { class: 'settings-field' },
-        h('span', { class: 'field-label' }, 'nexus_token'),
+        h('span', { class: 'field-label' }, 'nexus_token — access token'),
         tokenIn,
       ),
     );
     const save = async (): Promise<void> => {
       const next = { ...current };
       for (const f of FIELDS) next[f.key] = inputs[f.key]?.value.trim() ?? '';
+      // connection first: the token typed here must ride on the very next
+      // request — saving it only after admin/config would lock the lockout in
+      const prevBase = localStorage.getItem('nexus_api_base') ?? '';
+      const prevToken = localStorage.getItem('nexus_token') ?? '';
+      saveConnection(apiBaseIn.value, tokenIn.value);
+      if (normalizeBase(apiBaseIn.value) !== API_BASE) {
+        saveSettingsLocal(next);
+        toast('api base changed — reloading…', 'ok');
+        window.setTimeout(() => window.location.reload(), 600);
+        return;
+      }
       try {
         const payload: Record<string, string | null> = {};
         for (const f of FIELDS) payload[f.key] = next[f.key] === '' ? null : next[f.key];
         const effective = await api.adminConfig(payload);
         saveSettingsLocal(next);
-        saveConnection(apiBaseIn.value, tokenIn.value);
         effPre.hidden = false;
         effPre.textContent = `effective (redacted):\n${JSON.stringify(effective, null, 2)}`;
-        if (normalizeBase(apiBaseIn.value) !== API_BASE) {
-          toast('api base changed — reloading…', 'ok');
-          window.setTimeout(() => window.location.reload(), 600);
-          return;
-        }
         toast('settings applied', 'ok');
         onSaved(next);
         window.setTimeout(() => close(), 500);
       } catch (e) {
-        toast(e instanceof Error ? e.message : String(e), 'error');
+        // not applied → put the browser back on the connection that worked
+        // (a wrong token would lock even the read-only views out)
+        saveConnection(prevBase, prevToken);
+        toast(e instanceof Error ? e.message : String(e), 'error', 8000);
       }
     };
 
@@ -125,7 +133,7 @@ export function openSettingsModal(
       h('div', { class: 'panel-label settings-section' }, 'connection — this browser only (localStorage)'),
       connForm,
       h('div', { class: 'muted small settings-note' },
-        `active API base: ${API_BASE === '' ? 'same-origin' : API_BASE}. Connector fields are stored in localStorage (nexus_settings) and applied to the server via POST /api/admin/config — env vars remain the defaults, empty fields are sent as null, secrets are redacted in responses. nexus_api_base + nexus_token stay in this browser; a changed api base reloads the page. /api/health stays open when the token gate is on.`,
+        `active API base: ${API_BASE === '' ? 'same-origin' : API_BASE}. Search is private: scans, intake and tasks need the access token unless this browser is on the server's own machine — ask the instance operator for it. Connector fields are stored in localStorage (nexus_settings) and applied to the server via POST /api/admin/config — env vars remain the defaults, empty fields are sent as null, secrets are redacted in responses. nexus_api_base + nexus_token stay in this browser; a changed api base reloads the page. /api/health stays open when the token gate is on.`,
       ),
       effPre,
       h('div', { class: 'row row-end gap8' },

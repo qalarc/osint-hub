@@ -8,12 +8,15 @@ Tools:
   nexus_status            health + connector states
   nexus_cases             list investigation cases
   nexus_case_create       new case
+  nexus_intake            subject intake: everything known about a person in
+                          one call, linked, with the ordered investigation
   nexus_add_entity        add (auto-dedup) an entity to a case
   nexus_link              typed relation between two entities
   nexus_graph             compact node+edge view of a case
   nexus_find_connections  shortest path between two entities
   nexus_pivots            suggested next actions for an entity/case
-  nexus_task_run          async connector run (hub_scan / flowsint_enrich /
+  nexus_task_run          async connector run (investigate / link_names /
+                          hub_scan / email_waterfall / flowsint_enrich /
                           openplanter_research / archon_ground / web_pivots)
   nexus_task_status       poll a task (or latest task of a case)
   nexus_triage            ranked leads (engine chain: jev -> laya -> heuristic)
@@ -122,6 +125,53 @@ def nexus_case_create(
 
 
 @mcp.tool()
+def nexus_intake(
+    name: str = "",
+    usernames: list[str] | None = None,
+    emails: list[str] | None = None,
+    phones: list[str] | None = None,
+    aliases: list[str] | None = None,
+    domains: list[str] | None = None,
+    location: str = "",
+    notes: str = "",
+    hub_job: str = "",
+    case_id: str = "",
+    case_name: str = "",
+    run: bool = True,
+) -> dict:
+    """Subject intake — THE FRONT DOOR for a person. Records everything known
+    about a subject and links every identifier to the person (person -uses->
+    username/email/phone); with run=True queues the ordered investigation
+    (anchors -> name search -> handle sweep -> profile enrichment -> identity
+    scoring -> pivots). A name alone derives and discovers handles; a lone
+    handle goes the other way first (find the name behind it). hub_job = a
+    finished osint-hub job id to pull in. case_id adds to an existing case;
+    without one a new case is created (named case_name, else the subject)."""
+    subject: dict = {
+        k: v
+        for k, v in {
+            "name": name,
+            "usernames": usernames,
+            "aliases": aliases,
+            "emails": emails,
+            "phones": phones,
+            "domains": domains,
+            "location": location,
+            "notes": notes,
+            "hub_job": hub_job,
+            "run": run,
+        }.items()
+        if v not in (None, "", [])
+    }
+    if case_id:
+        return _req("POST", f"/api/cases/{case_id}/intake", subject, timeout=60.0)
+    body = {"subject": subject, "run": run}
+    if case_name:
+        body["case_name"] = case_name
+    return _req("POST", "/api/intake", body, timeout=60.0)
+
+
+@mcp.tool()
 def nexus_add_entity(
     case_id: str,
     etype: str,
@@ -199,8 +249,8 @@ def nexus_find_connections(case_id: str, a: str, b: str) -> dict:
 def nexus_pivots(case_id: str, entity: str = "") -> dict:
     """Suggested next investigative actions (priority-ranked, connector-gated).
     Pass entity id to focus; omit for case-wide. Actions map to nexus_task_run
-    kinds: hub_scan / flowsint_enrich:<enricher> / openplanter_research /
-    archon_ground."""
+    kinds: investigate / link_names / email_waterfall / hub_scan /
+    flowsint_enrich:<enricher> / openplanter_research / archon_ground."""
     q = f"?entity={urllib.parse.quote(entity)}" if entity else ""
     return _req("GET", f"/api/cases/{case_id}/pivots{q}")
 
@@ -213,6 +263,13 @@ def nexus_task_run(
     case_id: str, kind: str, target: str = "", params: dict | None = None
 ) -> dict:
     """Launch an async connector task on a case (202 + task id). kinds:
+    investigate {} on a person — the ordered pathway (anchors -> name search
+    -> handle sweep -> enrichment -> identity scoring -> pivots); options
+    {rescan?, skip_names?},
+    link_names {} on a username — find the name behind the handle, then
+    investigate that person,
+    email_waterfall {} on an email — registrations -> profiles -> handles,
+    person_sweep {} on a person — handle derivation + sweep only,
     hub_scan {scan: username|phone|email|image, value?},
     flowsint_enrich {enrichers: [names]},
     openplanter_research {question} (recursive agent deep-dive),

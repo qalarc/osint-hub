@@ -51,13 +51,20 @@ scripts/run.sh     # serves API + frontend at http://127.0.0.1:8799
 |---|---|
 | `GET /api/health` | ok, version, tools_installed, auth_required |
 | `GET /api/tools` | tool cards (installed state + setup hints) |
-| `POST /api/scan` | single: `{"type":"username\|phone\|email","value":"...","tools":[...],"options":{...}}` · **multi (Case File)**: `{"type":"multi","value":{"username":...,"phone":...,"email":...},"tools":[...],"options":{"timeout":10,"sites":[...]}}` → `{"job_id":...}` — any subset of the three identifiers, tools auto-pair to each by kind |
-| `GET /api/jobs/{id}` | snapshot: status, per-tool results — each `{tool, qtype, qvalue, status, found:[{site,url}], info:[{key,value\|url}], error}` |
-| `GET /api/jobs/{id}/stream` | SSE: `snapshot` / `log` / `found` / `info` / `tool_done` / `job_done` events (all carry `qtype` on multi jobs) |
+| `POST /api/scan` | single: `{"type":"username\|phone\|email","value":"...","tools":[...],"options":{...}}` · **multi (Case File)**: `{"type":"multi","value":{"name":...,"username":...,"phone":...,"email":...},"tools":[...],"options":{"timeout":10,"sites":[...]}}` → `{"job_id":...}` — any subset of the identifiers, tools auto-pair to each by kind. `name` is context only (nothing is scanned for it): it travels with the job and names the person when the case is handed to NEXUS |
+| `GET /api/jobs/{id}` | snapshot: status, per-tool results — each `{tool, qtype, qvalue, status, found:[{site,url,tier,score,check?}], info:[{key,value\|url}], error}` — plus **`hits`**: the ranked, cross-tool merged list (`{qtype,qvalue,site,url,host,platform,handle,tools,tier,score,reason,check?}`) and **`verify`**: the page-check state (`{state: pending\|done, checked, confirmed, up, gone, blocked}`) |
+| `GET /api/jobs/{id}/stream` | SSE: `snapshot` / `log` / `found` / `info` / `tool_done` / `job_done` / `hits_verified` events (all carry `qtype` on multi jobs) |
 | `GET /api/jobs?limit=15` | recent jobs |
+| `GET /api/soft-sites` | hosts that answer "found" for any username (seed + latest control probes), last probe time, staleness |
+| `POST /api/calibrate` | queue a soft-404 control probe now (random handle through the username tools) → 202 |
 
 - `found` = discovered accounts/profiles; `info` = structured intelligence (phoneinfoga number facts: E164/Local/Country/Carrier…, plus Google-dork "search pivot" links)
 - identifier kinds: **username** → sherlock, maigret · **phone** → phoneinfoga, ignorant, searchphone · **email** → holehe · **image** → revimg (reverse-image online discovery: Yandex/Bing/TinEye pages where the image appears — discovery only; face analysis stays in qalarc's own face-engine stack). Options: `engines` (list), per-engine caps built in.
+
+**Ranking.** Scanners claim "found" whenever a profile URL answers like an existing page. `backend/hits.py` merges the per-tool lists by canonical profile URL, then tiers every hit:
+`verified` (≥2 tools) · `likely` (one tool, reliable host) · `single` (one tool) · `weak` (host known to answer 200 regardless — login walls) · `filtered` (soft-404 host: it answered "found" for a random control handle; `backend/calibrate.py` re-measures those every `OSINT_SOFT_TTL`, 6 h). Tiers grade **existence**, not identity — an account with the handle is not necessarily the person; NEXUS scores that.
+**Page check.** Right after a scan closes the hub fetches the top `OSINT_VERIFY_MAX` (60) hit pages itself and records `check.state` on each: `confirmed` (200 and the handle is on the page) · `up` (200, handle not in the HTML) · `gone` (404/410 — demoted to `weak`, shown but not counted) · `blocked` · `error`. It never delays the scan: the snapshot is readable at once and carries `verify.state: pending` until it lands.
+**Handoff.** The page's **Open in NEXUS** posts `POST {nexus}/api/intake` with the subject and the job snapshot (after the page check) and opens the new case; NEXUS URL/API/token live in the page's Settings.
 
 Auth: set `OSINT_HUB_TOKEN` → all scan/job endpoints require `Authorization: Bearer <token>`.
 Rate limit: `OSINT_HUB_RATE_LIMIT` (default `20/hour` per IP). Concurrency: `OSINT_HUB_MAX_CONCURRENT` (default 2).
@@ -93,7 +100,7 @@ ships disabled-but-recommended for localhost, and mandatory in the deploy checkl
 
 ## Tools & quirks (learned during integration, 2026-09-06)
 
-- **sherlock**: `--site` limits scope (used for fast tests); output parsed from `[+] Site: url` lines. Site list: `../public_repos/osint/sherlock/sherlock_project/resources/data.json`.
+- **sherlock**: `--site` limits scope (used for fast tests); output parsed from `[+] Site: url` lines. Site list: `../public_repos/osint/sherlock/sherlock_project/resources/data.json`. Always run with `--no-txt`: without it sherlock drops a `<username>.txt` report into its working directory — for a service, the repo root (tracked `torvalds.txt`/`fivelidz.txt`/`borogrove.txt` are old litter of this kind).
 - **maigret**: needs `--no-autoupdate --no-recursion --no-extracting --no-progressbar` for
   bounded web-service runs; its DB builds on first run (slow first scan is normal). Covers
   Tinder/Badoo/MeetMe/AFF — powers the Dating tab (client-side domain filter).

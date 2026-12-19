@@ -57,7 +57,7 @@ async fn boot_server(args: &Args) -> anyhow::Result<u16> {
 
     // Serve for the lifetime of the process; log if it ever dies early.
     tokio::spawn(async move {
-        if let Err(e) = axum::serve(listener, app).await {
+        if let Err(e) = axum::serve(listener, app.into_make_service_with_connect_info::<std::net::SocketAddr>()).await {
             tracing::error!("nexus server stopped: {e}");
         }
     });
