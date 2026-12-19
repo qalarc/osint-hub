@@ -1,9 +1,12 @@
 /**
- * Left rail: cases list, connectors health, tasks mini-feed, add-entity form.
+ * Left rail: cases list (expandable → entity management), connectors health,
+ * tasks mini-feed, add-entity form. Entity counts + entity lists come from
+ * lazily-fetched, 60s-cached per-case calls (getCase / getGraph).
  */
-import { api } from './api';
-import { clear, emptyState, h, guarded, timeAgo, toast } from './dom';
-import { ETYPES, type Case, type Entity, type Health, type Task } from './types';
+import { api, type BatchResult } from './api';
+import { clear, emptyState, h, guarded, openModal, timeAgo, toast, truncate } from './dom';
+import { etypeColor } from './graph';
+import { ETYPES, type Case, type CaseGraph, type Entity, type Health, type Task } from './types';
 
 export interface RailCallbacks {
   selectCase(id: string): void;
@@ -13,6 +16,8 @@ export interface RailCallbacks {
   tasksChanged(): void;
   currentCaseId(): string | null;
   currentEntities(): Entity[];
+  /** Open the subject intake form (everything known about a person, in order). */
+  openIntake(): void;
 }
 
 const STATUS_DOT: Record<string, string> = {
@@ -21,6 +26,11 @@ const STATUS_DOT: Record<string, string> = {
   archived: 'dot dot-off',
   closed: 'dot dot-off',
 };
+
+const ENTITY_CAP = 30; // visible rows per expanded case ("+N more" beyond)
+const CACHE_TTL = 60_000;
+
+interface CacheEntry<T> { at: number; v: T }
 
 export class Rail {
   readonly el: HTMLElement;
@@ -32,6 +42,9 @@ export class Rail {
   private labelInput: HTMLInputElement;
   private activeId: string | null = null;
   private cases: Case[] = [];
+  private expanded = new Set<string>();
+  private caseStats = new Map<string, CacheEntry<number>>();
+  private graphCache = new Map<string, CacheEntry<CaseGraph>>();
 
   constructor(private readonly cb: RailCallbacks) {
     this.el = h('aside', { class: 'rail rail-left', id: 'rail-left' });
@@ -110,10 +123,141 @@ export class Rail {
     });
     this.el.append(
       h('section', { class: 'panel panel-rail' },
-        h('header', { class: 'panel-head' }, h('span', { class: 'panel-label' }, 'add entity')),
+        h('header', { class: 'panel-head' },
+          h('span', { class: 'panel-label' }, 'add entity'),
+          h('button', {
+            class: 'btn btn-ghost btn-sm', type: 'button',
+            title: 'batch intake — paste CSV / pick a file, queue entities + sweeps (cap 25/submit)',
+            onclick: () => this.openBatchModal(),
+          }, '+ batch'),
+        ),
+        h('button', {
+          class: 'btn btn-sm btn-primary btn-block intake-rail-btn', type: 'button',
+          title: 'subject intake — name, handles, emails, phones, domains, photos in one form, linked to the person, then the ordered investigation',
+          onclick: () => this.cb.openIntake(),
+        }, '＋ subject — full intake'),
         this.entityForm,
       ),
     );
+  }
+
+  // ---------------------------------------------------------- batch intake
+
+  /** CSV bulk intake modal: paste or file → POST /api/cases/{id}/batch. */
+  private openBatchModal(): void {
+    const caseId = this.cb.currentCaseId();
+    if (!caseId) { toast('select a case first', 'warn'); return; }
+
+    const ta = h('textarea', {
+      class: 'textarea textarea-sm mono', rows: '8', spellcheck: 'false',
+      placeholder: 'one row per line — a handle, an email, a phone, or CSV "etype,label"\nabrown\nalex@example.com\nperson,Alex Brown',
+    }) as HTMLTextAreaElement;
+    const fileIn = h('input', {
+      class: 'input input-sm', type: 'file', accept: '.csv,.txt,text/csv,text/plain',
+      'aria-label': 'batch file',
+    }) as HTMLInputElement;
+    fileIn.addEventListener('change', () => {
+      const f = fileIn.files?.[0];
+      if (f) void f.text().then((t) => { ta.value = t; });
+    });
+    const status = h('div', { class: 'muted small' }, 'max 25 rows per submit — rows queue as hub scans / sweeps (watch the console)');
+    const rowsEl = h('div', { class: 'batch-rows' });
+    const submitBtn = h('button', { class: 'btn btn-primary', type: 'submit' }, '⇪ queue batch') as HTMLButtonElement;
+    const closeBtn = h('button', {
+      class: 'btn', type: 'button',
+      onclick: () => m.close(),
+    }, 'close');
+
+    const form = h('form', { class: 'batch-form' },
+      h('label', { class: 'field-label' }, 'paste CSV / lines'), ta,
+      h('label', { class: 'field-label' }, '…or load a file (.csv / .txt)'), fileIn,
+      status, rowsEl,
+      h('div', { class: 'row row-end gap8' }, closeBtn, submitBtn),
+    );
+
+    const csvLines = (): string[] => ta.value.split('\n').map((l) => l.trim()).filter((l) => l.length > 0);
+
+    form.addEventListener('submit', (e) => {
+      e.preventDefault();
+      const lines = csvLines();
+      if (lines.length === 0) { toast('nothing to import', 'warn'); return; }
+      if (lines.length > 25) {
+        toast(`cap 25 rows per submit — got ${lines.length}; split the file`, 'warn');
+        return;
+      }
+      submitBtn.disabled = true;
+      submitBtn.textContent = '⠋ queueing…';
+      void guarded(api.batchIntake(caseId, { csv: ta.value.trim(), sweep: true }).then((r) => {
+        status.textContent = `queued ${r.queued} row${r.queued === 1 ? '' : 's'} — per-row progress below (also in the console)`;
+        submitBtn.disabled = false;
+        submitBtn.textContent = '⇪ queue more';
+        this.invalidateCase(caseId);
+        this.cb.graphDirty();
+        this.renderBatchRows(r, rowsEl);
+        this.pollBatchRows(caseId, rowsEl);
+        return r;
+      }), undefined).finally(() => {
+        if (submitBtn.textContent === '⠋ queueing…') {
+          submitBtn.disabled = false;
+          submitBtn.textContent = '⇪ queue batch';
+        }
+      });
+    });
+
+    const m = openModal('batch intake', (body) => { body.append(form); }, { wide: true });
+    void m;
+  }
+
+  /** Server reply → one row per accepted line, live status when a task was queued.
+   *  The reply is the truth (input order, labels as parsed): handles become
+   *  hub scans, emails an email waterfall, bare lines get typed by content. */
+  private renderBatchRows(r: BatchResult, rowsEl: HTMLElement): void {
+    clear(rowsEl);
+    const rows = r.rows ?? [];
+    if (rows.length === 0) {
+      rowsEl.append(h('div', { class: 'muted small pad6' },
+        r.queued > 0 ? `…${r.queued} row${r.queued === 1 ? '' : 's'} queued — follow them in the console`
+          : 'nothing queued — every line was skipped (empty or unrecognised)'));
+      return;
+    }
+    for (const row of rows) {
+      rowsEl.append(h('div', {
+        class: `batch-row ${row.task_id ? 'st-queued' : 'st-skipped'}`,
+        ...(row.task_id ? { dataset: { taskId: row.task_id } } : {}),
+        title: `${row.etype ?? ''} ${row.label}`.trim(),
+      },
+        h('span', { class: 'dot' }),
+        h('span', { class: 'batch-row-label', title: row.label }, truncate(row.label, 40)),
+        h('span', { class: 'batch-row-kind mono muted' }, row.task_kind ?? 'recorded'),
+        h('span', { class: 'batch-row-status mono' }, row.task_id ? 'queued' : '—'),
+      ));
+    }
+    if (r.skipped > 0) {
+      rowsEl.append(h('div', { class: 'muted small pad6' },
+        `${r.skipped} line${r.skipped === 1 ? '' : 's'} skipped — empty or unrecognised`));
+    }
+  }
+
+  /** Poll task status into the batch rows until the modal goes away. */
+  private pollBatchRows(caseId: string, rowsEl: HTMLElement): void {
+    const timer = window.setInterval(() => {
+      if (!document.body.contains(rowsEl)) {
+        window.clearInterval(timer);
+        return;
+      }
+      void api.listTasks(caseId).then((tasks) => {
+        if (!document.body.contains(rowsEl)) { window.clearInterval(timer); return; }
+        const byId = new Map(tasks.map((t) => [t.id, t]));
+        for (const row of Array.from(rowsEl.querySelectorAll<HTMLElement>('.batch-row[data-task-id]'))) {
+          const t = byId.get(row.dataset.taskId ?? '');
+          if (!t) continue;
+          row.classList.remove('st-queued', 'st-running', 'st-done', 'st-error');
+          row.classList.add(`st-${t.status}`);
+          const st = row.querySelector<HTMLElement>('.batch-row-status');
+          if (st) st.textContent = t.status;
+        }
+      }).catch(() => { /* transient — retry on next tick */ });
+    }, 3000);
   }
 
   get isOpen(): boolean { return true; }
@@ -123,12 +267,52 @@ export class Rail {
   private submitEntity(): void {
     const caseId = this.cb.currentCaseId();
     const label = this.labelInput.value.trim();
-    if (!caseId) { toast('select a case first', 'warn'); return; }
+    if (!caseId) { toast('still connecting — pick a case in the list above first', 'warn'); return; }
     if (!label) { toast('label required', 'warn'); return; }
     const etype = this.etypeSelect.value;
     this.labelInput.value = '';
-    void guarded(api.addEntity(caseId, { etype, label }), (r) =>
-      r.deduplicated ? `"${label}" merged with existing entity` : `entity added: ${label}`);
+    void guarded(api.addEntity(caseId, { etype, label }), (r) => {
+      this.invalidateCase(caseId); // entity count + expanded list changed
+      const msg = r.deduplicated
+        ? `"${label}" merged with existing entity`
+        : `entity added: ${label}`;
+      return msg;
+    });
+  }
+
+  // ------------------------------------------------------ lazy per-case data
+
+  private invalidateCase(caseId: string): void {
+    this.caseStats.delete(caseId);
+    this.graphCache.delete(caseId);
+    if (this.expanded.has(caseId)) this.renderCases(); // re-fetch expanded list
+  }
+
+  /** GET /api/cases/{id} → stats.entities, cached 60s. */
+  private async entityCount(caseId: string): Promise<number | null> {
+    const c = this.caseStats.get(caseId);
+    if (c && Date.now() - c.at < CACHE_TTL) return c.v;
+    try {
+      const { stats } = await api.getCase(caseId);
+      const n = typeof stats.entities === 'number' ? stats.entities : 0;
+      this.caseStats.set(caseId, { at: Date.now(), v: n });
+      return n;
+    } catch {
+      return null;
+    }
+  }
+
+  /** GET /api/cases/{id}/graph, cached 60s — powers the expandable list. */
+  private async caseGraph(caseId: string): Promise<CaseGraph | null> {
+    const c = this.graphCache.get(caseId);
+    if (c && Date.now() - c.at < CACHE_TTL) return c.v;
+    try {
+      const g = await api.getGraph(caseId);
+      this.graphCache.set(caseId, { at: Date.now(), v: g });
+      return g;
+    } catch {
+      return null;
+    }
   }
 
   async refreshCases(selectId?: string): Promise<void> {
@@ -149,20 +333,42 @@ export class Rail {
   }
 
   private renderCases(): void {
+    // add-entity form is only usable with an active case
+    const hasCase = this.activeId !== null;
+    for (const el of [this.etypeSelect, this.labelInput, this.entityForm.querySelector('button')]) {
+      if (el) (el as HTMLInputElement | HTMLButtonElement).disabled = !hasCase;
+    }
+    this.entityForm.style.opacity = hasCase ? '1' : '0.45';
+    this.entityForm.title = hasCase ? '' : 'waiting for a case — loads in a moment';
     clear(this.casesList);
     if (this.cases.length === 0) {
       this.casesList.append(emptyState('no cases', 'create one above to begin'));
       return;
     }
     for (const c of this.cases) {
+      const isOpen = this.expanded.has(c.id);
+      const chev = h('button', {
+        class: 'btn btn-ghost btn-xs case-chev', type: 'button',
+        title: isOpen ? 'collapse entity list' : 'expand entity list',
+        'aria-expanded': String(isOpen),
+        onclick: (e: Event) => {
+          e.stopPropagation();
+          if (this.expanded.has(c.id)) this.expanded.delete(c.id);
+          else this.expanded.add(c.id);
+          this.renderCases();
+        },
+      }, isOpen ? '▾' : '▸');
+      const countEl = h('span', { class: 'case-count mono', title: 'entity count' }, '');
       const row = h('div', {
         class: `case-row${c.id === this.activeId ? ' active' : ''}`,
         role: 'listitem', tabindex: '0',
         onclick: () => this.cb.selectCase(c.id),
         onkeydown: (e: KeyboardEvent) => { if (e.key === 'Enter') this.cb.selectCase(c.id); },
       },
+        chev,
         h('span', { class: STATUS_DOT[c.status] ?? 'dot dot-off', title: c.status }),
         h('span', { class: 'case-name', title: c.name }, c.name),
+        countEl,
         h('span', { class: 'case-updated' }, timeAgo(c.updated_at)),
         h('button', {
           class: 'btn btn-ghost btn-xs case-del', type: 'button', title: 'delete case',
@@ -178,7 +384,67 @@ export class Rail {
         }, '✕'),
       );
       this.casesList.append(row);
+      // lazy entity count for the visible row — 60s cache
+      void this.entityCount(c.id).then((n) => {
+        if (n !== null) countEl.textContent = `· ${n}`;
+      });
+      if (isOpen) {
+        const sub = h('div', { class: 'case-entities' },
+          h('div', { class: 'muted small pad6' }, 'loading entities…'));
+        this.casesList.append(sub);
+        void this.renderCaseEntities(c.id, sub);
+      }
     }
+  }
+
+  /** Entity list under an expanded case row: etype dot + label + ✕ delete. */
+  private async renderCaseEntities(caseId: string, container: HTMLElement): Promise<void> {
+    const g = await this.caseGraph(caseId);
+    if (!this.expanded.has(caseId)) return; // collapsed meanwhile
+    clear(container);
+    if (!g) {
+      container.append(h('div', { class: 'muted small pad6' }, 'entities unavailable'));
+      return;
+    }
+    if (g.nodes.length === 0) {
+      container.append(h('div', { class: 'muted small pad6' }, 'no entities yet'));
+      return;
+    }
+    for (const en of g.nodes.slice(0, ENTITY_CAP)) {
+      container.append(this.entityRow(caseId, en, container));
+    }
+    if (g.nodes.length > ENTITY_CAP) {
+      container.append(h('div', { class: 'ce-more' },
+        `+${g.nodes.length - ENTITY_CAP} more — full list on the graph`));
+    }
+  }
+
+  private entityRow(caseId: string, en: Entity, container: HTMLElement): HTMLElement {
+    const del = h('button', {
+      class: 'btn btn-ghost btn-xs ce-del', type: 'button', title: 'delete entity',
+      onclick: (e: Event) => {
+        e.stopPropagation();
+        if (!window.confirm(`Delete entity "${en.label}"? Its relations detach; evidence stays on the case.`)) return;
+        void guarded(api.deleteEntity(en.id).then(() => {
+          this.caseStats.delete(caseId);
+          this.graphCache.delete(caseId);
+          void this.renderCaseEntities(caseId, container);
+          this.cb.graphDirty(); // refresh graph + stoplights
+          return true;
+        }), `entity deleted: ${en.label}`);
+      },
+    }, '✕');
+    const go = (): void => { this.cb.selectCase(caseId); this.cb.selectEntity(en.id); };
+    return h('div', {
+      class: 'case-ent', role: 'listitem', tabindex: '0',
+      title: `${en.etype} — click to inspect`,
+      onclick: go,
+      onkeydown: (e: KeyboardEvent) => { if (e.key === 'Enter') go(); },
+    },
+      h('span', { class: 'dot dot-inline', style: `background:${etypeColor(String(en.etype))}` }),
+      h('span', { class: 'ce-label' }, en.label),
+      del,
+    );
   }
 
   async refreshHealth(): Promise<void> {

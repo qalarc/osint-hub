@@ -36,6 +36,9 @@ Authorized-use OSINT only. Ethics framing mirrors flowsint ETHICS.md.
 | `JEV_URL` | `https://api.typesafe.ai/v1/systemone` | Jev (TypeSafe AI) calibrated-decision endpoint |
 | `JEV_API_KEY` | falls back to `TYPESAFE_API_KEY` env, else `~/.secrets/typesafe.env` | Jev bearer key. NEVER log; redact in admin/config responses |
 | `NEXUS_CONFIG` | `<repo>/nexus/data/config.json` | persisted runtime overlay written by POST /api/admin/config (0600), reloaded at boot |
+| `NEXUS_TOKEN` | (none) | when set, every `/api` route but `/api/health` needs `Authorization: Bearer` |
+| `NEXUS_PUBLIC_SEARCH` | (unset) | `1` opts an instance out of the search privacy gate (§4) |
+| `GITHUB_TOKEN` | (none; `GH_TOKEN` as fallback) | optional bearer, sent to `api.github.com` only (name search + profile reads). Key-less GitHub allows 60 core + 10 search requests/hour per IP — one deep investigation outspends it and profile reads then 403 until the hour turns |
 
 Health `{connector: up|down|unset}` for hub, flowsint, openplanter, archon, laya, jev.
 Triage engine chain (configurable order): `jev` (remote calibrated) → `laya`
@@ -67,7 +70,23 @@ verbatim; website→lowercased host+path. `data` is free JSON (e.g.
 ```
 `rel` free-form typed string, canonical set: `uses owns resolves_to
 subdomain_of registered_to mentions contacted same_as paid_to located_in
-member_of works_at sourced_from derived_from related_to posted_on`.
+member_of works_at sourced_from derived_from related_to posted_on
+has_profile`.
+
+### Accounts and identity
+One `username` entity per handle, one `social_profile` entity per
+(handle, platform) — labelled `"{handle} @ {platform}"`, `data.url` the
+profile page. A hub scan draws `username —has_profile→ social_profile`;
+a person owns handles with `person —uses→ username`. Two confidences,
+kept apart on purpose: the profile's `confidence` is *existence* (hub tier,
+raised to ≥0.85 when the hub itself fetched the page and found the handle),
+the `uses` edge's `confidence` is *identity* — scored by
+`connectors/identity.rs` onto the handle's `data`:
+`origin` (`provided` analyst-supplied · `linked` vouched for by a profile ·
+`name_search` · `derived` from the name), `identity_score` 0–100,
+`identity_verdict` `likely-match|possible-match|noise`, `identity_signals`
+`[{signal,weight}]`. Enrichment adds `display_name avatar bio location
+linked[]` to profiles.
 
 ### Evidence
 ```json
@@ -168,6 +187,37 @@ lines: `{"type":"case_updated|task_update|entity_added","case_id":...,...}`.
 - `GET  /api/cases/{id}/path?a=e_1&b=e_2` → `{"path":[ids] | null}`
 - `GET  /api/cases/{id}/pivots?entity=e_1` → `{"pivots":[PivotSuggestion...]}`
 
+### Subject intake — the ordered front door
+- `POST /api/cases/{id}/intake` `{name?, aliases?, usernames?, emails?,
+  phones?, domains?, images?, location?, notes?, hub_job? | hub_snapshot?, run?}`
+  → 201 `{person:{id,label}|null, entities:[{id,etype,label,created}],
+  task_id|null, note}`. Every identifier is recorded and linked to the person
+  (`uses`, 0.9 — the analyst vouched for it); `hub_job` pulls a finished hub
+  scan by id, `hub_snapshot` ingests one in hand (the hub UI, the lite engine).
+  `run:true` queues `investigate` on the person, or `link_names` on the first
+  handle when no name was given. Idempotent: re-submitting adds what is new.
+- `POST /api/intake` `{case_name?, subject:{…intake fields…}, run?}` → 201 as
+  above plus `case`. Case name defaults to the name, else the first handle.
+- `POST /api/cases/{id}/hub_import` `{job_id}` | `{snapshot}` →
+  `{"ok":true,"summary":"..."}`. A job carrying `value.name` also gets its
+  person: the handles it swept link to a person of that name as `provided`.
+- `POST /api/cases/{id}/batch` `{csv, sweep?}` → `{"queued":N,
+  "rows":[{entity_id,label,etype,task_id,task_kind}],"skipped":N}`. One row
+  per accepted line, input order; `task_id` null when nothing was queued.
+  A line is a bare label (typed by content: handle / email / phone / name) or
+  `"etype,label"`. Task by type: name → `investigate`, handle → `hub_scan`,
+  email → `email_waterfall`, domain → `web_pivots`.
+
+### Privacy gate
+Search is not public. Every non-GET under `/api`, from a caller that is
+neither bearing a valid token nor a *trusted local* connection, answers 401
+`{"error","code":"search_private"|"read_only"}` — GETs stay open so a public
+instance can still show a curated case. Trusted local = loopback peer, no
+proxy headers (`X-Forwarded-For`, `CF-Connecting-IP`, …), and either no
+`Origin` or a loopback / same-host `Origin` (a page on another site in a
+local browser is not local). With `NEXUS_TOKEN` set the token is required
+for everything but health instead.
+
 ### Entities / relations / evidence / timeline / docs
 - `POST /api/cases/{id}/entities` `{etype,label,data?,confidence?}` → 201 `{"entity":Entity,"deduplicated":bool}`
 - `GET  /api/entities/{id}` → `{"entity":E,"relations":[R...],"evidence":[V...],"doc":str|null}`
@@ -187,8 +237,19 @@ lines: `{"type":"case_updated|task_update|entity_added","case_id":...,...}`.
 ### Tasks (async connector runs)
 - `POST /api/cases/{id}/tasks` `{kind, target?, params?}` → 202 `{"task":T}`
   - `hub_scan` — params `{scan:"username|phone|email|image", value?}` (value
-    defaults to target entity label). Runs hub multi-scan, ingests every hit
-    as entity + relation (`uses`/`resolves_to`) + evidence + timeline.
+    defaults to target entity label). Runs hub multi-scan; each ranked hit
+    becomes a `social_profile` (`has_profile` from the handle) + evidence +
+    timeline. Soft-404 and page-gone hits stay as evidence on the handle only.
+  - `investigate` — on a `person`, params `{rescan?, skip_names?}`. The
+    ordered pathway: ① anchors (emails → registrations, gravatar, HIBP)
+    ② name search (GitHub users, Brave → profile URLs) ③ derived handle
+    candidates swept ④ profile enrichment ⑤ identity scoring ⑥ pivots.
+  - `link_names` — on a `username`: sweep the handle, read its profiles,
+    confirm the name behind them (link to a known person or pull a new one
+    in), then `investigate` that person.
+  - `person_sweep` — on a `person`: steps ③–⑥ only.
+  - `email_waterfall` — on an `email`: registrations → profiles → handles,
+    each scored for identity.
   - `flowsint_enrich` — params `{enrichers:["subdomain_discovery",...]}` on
     target entity; ingests produced nodes/edges.
   - `openplanter_research` — params `{question}`. Spawns CLI agent in the
@@ -238,11 +299,30 @@ pub async fn serve(cfg: Config) -> anyhow::Result<()>; // bind 127.0.0.1:NEXUS_P
 
 - **hub.rs** — `POST {NEXUS_HUB_URL}/api/scan` `{type:"multi",value,tools:[...],options:{}}`
   w/ `Authorization: Bearer $OSINT_HUB_TOKEN` (omit when unset) → 202
-  `{job_id}`; poll `GET /api/jobs/{id}` every 2s until `status` ∈
-  `done|error` (timeout 15min). Job snapshot shape:
-  `{id,status,created,finished,results:[{qtype,tool,status,found:[{site,url}],info:[{k,v}],error}...],events:[...]}`.
-  Digest → per hit: entity(etype by qtype: username/phone/email) + relation
-  to the scanned target (`uses`) + evidence{tool_result,url,site}.
+  `{job_id}`; poll `GET /api/jobs/{id}` (400 ms, then 2s) until `status` ∈
+  `done|error|cancelled` (timeout 20min), then while `verify.state ==
+  "pending"` (≤30s — the hub checks the top hit pages right after a scan
+  closes). Job snapshot:
+  `{id,status,value,results:[{qtype,qvalue,tool,status,found:[{site,url}],info:[{key,value}],error}...],
+  hits:[{qtype,qvalue,site,url,host,platform,handle,tools,tier,reason,check?}],
+  verify:{state,checked,confirmed?,up?,gone?,blocked?}}`. Tiers:
+  `verified` (≥2 tools) `likely` (reliable host) `single` `weak` `filtered`
+  (soft-404 host); `check.state` ∈ `confirmed|up|gone|blocked|error` from the
+  hub's own fetch. Ingest per (qtype,qvalue) subject: username → profile
+  nodes + `has_profile` + evidence; `filtered` and `gone` → evidence on the
+  handle only (0.1); email → `data.registrations` + profiles; phone →
+  facts in `data` + search pivots as evidence. A hub without `hits` is
+  merged here from `results` with a static soft-404 seed.
+- **enrich.rs** — reads a profile page through the platform's own API
+  (GitHub, GitLab, Keybase, Hugging Face, Docker Hub, Telegram, Mastodon,
+  Bluesky) → `display_name avatar bio location linked[]` onto the profile.
+- **namesearch.rs** — name → handles: GitHub user search (`"<name>"
+  in:fullname`) + Brave results narrowed to profile URLs; each hit is a
+  `name_search` handle at 0.45 until a profile shows the name.
+- **identity.rs** — scores every handle of a person (origin, profile display
+  names, email local-part, gravatar / registration overlap, name-in-handle,
+  collisions) → `identity_score/verdict/signals` on the handle and the
+  `uses` edge confidence.
 - **flowsint.rs** — base `FLOWSINT_URL`. `up` = `GET {base}/api/health`
   responds ok (any 2xx). Enricher run: `POST {base}/api/enrichers/run`
   `{type, value, enricher}` — VERIFY exact route/shape against flowsint docs

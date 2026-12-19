@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import json
 import os
+import sys
 import time
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor
@@ -39,15 +40,8 @@ TIER_Q = {
 }
 
 
-def _key() -> str:
-    k = os.environ.get("TYPESAFE_API_KEY", "")
-    if not k:
-        f = Path.home() / ".secrets" / "typesafe.env"
-        if f.is_file():
-            for line in f.read_text().splitlines():
-                if line.startswith("TYPESAFE_API_KEY="):
-                    k = line.split("=", 1)[1].strip()
-    return k
+sys.path.insert(0, str(Path.home() / "projects/GLM_projects/Laya_integrations/mcp_finetune"))
+from keys import get_key as _key
 
 
 def jev_decide(state: str, questions: dict) -> dict:

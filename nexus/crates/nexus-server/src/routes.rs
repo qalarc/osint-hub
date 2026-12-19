@@ -97,6 +97,7 @@ async fn list_cases(State(state): State<Arc<AppState>>) -> ApiResult<Json<Value>
 
 async fn create_case(
     State(state): State<Arc<AppState>>,
+    req_headers: axum::http::HeaderMap,
     Json(body): Json<Value>,
 ) -> ApiResult<Response> {
     let name = jstr(&body, "name").filter(|n| !n.trim().is_empty());
@@ -115,6 +116,9 @@ async fn create_case(
         .unwrap_or_default();
     let case = state.store.create_case(&name, &notes, &tags)?;
     state.bus.emit("case_updated", &case.id);
+    let (fwd, ua) = client_info(&req_headers);
+    let sess = session_hash(&state, fwd.as_deref(), ua.as_deref());
+    track(&state, &sess, "case_create", &case.name);
     Ok((StatusCode::CREATED, Json(json!({"case": case}))).into_response())
 }
 
@@ -230,6 +234,7 @@ async fn case_pivots(
 async fn add_entity(
     State(state): State<Arc<AppState>>,
     Path(id): Path<String>,
+    req_headers: axum::http::HeaderMap,
     Json(body): Json<Value>,
 ) -> ApiResult<Response> {
     require_case(&state, &id)?;
@@ -252,6 +257,11 @@ async fn add_entity(
         let _ = state.store.render_doc(&entity.id);
     }
     state.bus.emit("entity_added", &id);
+    if !deduplicated {
+        let (fwd, ua) = client_info(&req_headers);
+        let sess = session_hash(&state, fwd.as_deref(), ua.as_deref());
+        track(&state, &sess, "entity_add", &format!("{} {}", etype_s, label));
+    }
     Ok((
         StatusCode::CREATED,
         Json(json!({"entity": entity, "deduplicated": deduplicated})),
@@ -324,12 +334,16 @@ async fn merge_entity(
 async fn merge_preview(
     State(state): State<Arc<AppState>>,
     Path(id): Path<String>,
+    req_headers: axum::http::HeaderMap,
     Json(body): Json<Value>,
 ) -> ApiResult<Json<Value>> {
     let other = jstr(&body, "other").ok_or_else(|| ApiError::Invalid("other required".into()))?;
     let a = require_entity(&state, &id)?;
     let b = require_entity(&state, &other)?;
     let similarity = nexus_core::similarity(&a.label, &b.label);
+    let (fwd, ua) = client_info(&req_headers);
+    let sess = session_hash(&state, fwd.as_deref(), ua.as_deref());
+    track(&state, &sess, "merge_preview", format!("{} {} vs {}", a.etype, a.label, b.label).as_str());
     let cfg = state.connectors();
     let (verdict, confidence, engine) = if (0.82..=0.97).contains(&similarity) && crate::connectors::jev::key_present(&cfg) {
         let state_str = format!(
@@ -420,6 +434,7 @@ async fn render_doc(
 
 async fn add_relation(
     State(state): State<Arc<AppState>>,
+    req_headers: axum::http::HeaderMap,
     Json(body): Json<Value>,
 ) -> ApiResult<Response> {
     let case_id = jstr(&body, "case_id").ok_or_else(|| ApiError::Invalid("case_id required".into()))?;
@@ -440,6 +455,9 @@ async fn add_relation(
     }
     let relation = state.store.add_relation(new)?;
     state.bus.emit("case_updated", &case_id);
+    let (fwd, ua) = client_info(&req_headers);
+    let sess = session_hash(&state, fwd.as_deref(), ua.as_deref());
+    track(&state, &sess, "relation_add", &rel);
     Ok((StatusCode::CREATED, Json(json!({"relation": relation}))).into_response())
 }
 
@@ -523,12 +541,17 @@ async fn add_timeline(
 async fn create_task(
     State(state): State<Arc<AppState>>,
     Path(id): Path<String>,
+    req_headers: axum::http::HeaderMap,
     Json(body): Json<Value>,
 ) -> ApiResult<Response> {
     require_case(&state, &id)?;
     let kind = jstr(&body, "kind").ok_or_else(|| ApiError::Invalid("kind required".into()))?;
     let valid = [
         "hub_scan",
+        "investigate",
+        "link_names",
+        "person_sweep",
+        "email_waterfall",
         "flowsint_enrich",
         "openplanter_research",
         "archon_ground",
@@ -546,6 +569,24 @@ async fn create_task(
         body.get("params").cloned().unwrap_or(json!({})),
     );
     state.bus.emit("task_update", &id);
+    let (fwd, ua) = client_info(&req_headers);
+    let sess = session_hash(&state, fwd.as_deref(), ua.as_deref());
+    let detail_label = rec
+        .target
+        .as_deref()
+        .and_then(|tid| state.store.get_entity(tid).ok().flatten())
+        .map(|e| e.label)
+        .unwrap_or_default();
+    track(
+        &state,
+        &sess,
+        "task_run",
+        &if detail_label.is_empty() {
+            kind.to_string()
+        } else {
+            format!("{kind} on {detail_label}")
+        },
+    );
     Ok((StatusCode::ACCEPTED, Json(json!({"task": rec.snapshot()}))).into_response())
 }
 
@@ -613,6 +654,7 @@ async fn task_stream(
 
 async fn triage_endpoint(
     State(state): State<Arc<AppState>>,
+    req_headers: axum::http::HeaderMap,
     Json(body): Json<Value>,
 ) -> ApiResult<Json<Value>> {
     let case_id = jstr(&body, "case_id").ok_or_else(|| ApiError::Invalid("case_id required".into()))?;
@@ -620,6 +662,9 @@ async fn triage_endpoint(
     let (engine, ranked) = crate::tasks::triage_case(&state, &case_id)
         .await
         .map_err(ApiError::Internal)?;
+    let (fwd, ua) = client_info(&req_headers);
+    let sess = session_hash(&state, fwd.as_deref(), ua.as_deref());
+    track(&state, &sess, "triage", &engine);
     Ok(Json(json!({
         "engine": engine,
         "ranked": ranked.iter().map(|r| json!({
@@ -857,7 +902,854 @@ async fn import_case(
         .into_response())
 }
 
+// ────────────────────────────────────────────── intake + hub import ──
+
+fn list_of(body: &Value, key: &str) -> Vec<String> {
+    body.get(key)
+        .and_then(|v| v.as_array())
+        .map(|a| {
+            a.iter()
+                .filter_map(|x| x.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(String::from)
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// Link `dst` from `src` with `rel` unless that exact edge exists.
+fn link_once(
+    store: &nexus_core::Store,
+    case_id: &str,
+    src: &str,
+    dst: &str,
+    rel: &str,
+    confidence: f64,
+    source: &str,
+) -> Result<(), String> {
+    let exists = store
+        .list_entity_relations(src)
+        .map_err(|e| e.to_string())?
+        .iter()
+        .any(|r| r.src == src && r.dst == dst && r.rel == rel);
+    if !exists {
+        store
+            .add_relation(
+                NewRelation::new(case_id, src, dst, rel)
+                    .with_confidence(confidence)
+                    .with_source(source),
+            )
+            .map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}
+
+/// One form, everything known about a subject → person + identifiers, linked.
+///
+/// {name?, aliases?, usernames?, emails?, phones?, domains?, images?,
+///  location?, notes?, hub_job? | hub_snapshot?, run?}
+///
+/// With a name the person is the hub of the graph and every identifier links
+/// to it (`uses`, 0.9 — the analyst vouched for it). Without one the handles
+/// stand alone and `link_names` pulls the name behind them. Hub results the
+/// caller already holds are ingested on their identifiers before anything runs.
+async fn apply_intake(state: &Arc<AppState>, case_id: &str, body: &Value) -> Result<Value, String> {
+    let store = &state.store;
+    let name = jstr(body, "name").filter(|n| !n.trim().is_empty()).map(|n| n.trim().to_string());
+    let usernames = list_of(body, "usernames");
+    let emails = list_of(body, "emails");
+    let phones = list_of(body, "phones");
+    if name.is_none() && usernames.is_empty() && emails.is_empty() && phones.is_empty() {
+        return Err("provide a name, or at least one username / email / phone".into());
+    }
+    let mut made: Vec<Value> = Vec::new();
+
+    // person — reused when the case already has someone with this name
+    let person: Option<nexus_core::Entity> = match &name {
+        Some(n) => {
+            let existing = store
+                .list_entities(case_id)
+                .map_err(|e| e.to_string())?
+                .into_iter()
+                .find(|e| {
+                    e.etype.as_str() == "person"
+                        && (crate::connectors::enrich::same_person_name(&e.label, n)
+                            || nexus_core::similarity(&e.label, n) > 0.93)
+                });
+            let (p, created) = match existing {
+                Some(p) => (p, false),
+                None => {
+                    let mut data = json!({});
+                    if let Some(l) = jstr(body, "location") {
+                        data["location"] = json!(l);
+                    }
+                    if let Some(n) = jstr(body, "notes") {
+                        data["notes"] = json!(n.chars().take(2000).collect::<String>());
+                    }
+                    let aliases = list_of(body, "aliases");
+                    if !aliases.is_empty() {
+                        data["aliases"] = json!(aliases);
+                    }
+                    let out = store
+                        .add_entity(case_id, NewEntity::new(EType::Person, n).with_confidence(1.0).with_data(data))
+                        .map_err(|e| e.to_string())?;
+                    let _ = store.render_doc(&out.entity.id);
+                    (out.entity, true)
+                }
+            };
+            made.push(json!({"id": p.id, "etype": p.etype, "label": p.label, "created": created}));
+            // alias entities hang off the person
+            for a in list_of(body, "aliases") {
+                let out = store
+                    .add_entity(case_id, NewEntity::new(EType::Alias, a).with_confidence(0.9))
+                    .map_err(|e| e.to_string())?;
+                link_once(store, case_id, &out.entity.id, &p.id, "same_as", 0.9, "intake")?;
+                if !out.deduplicated {
+                    made.push(json!({"id": out.entity.id, "etype": out.entity.etype, "label": out.entity.label, "created": true}));
+                }
+            }
+            Some(p)
+        }
+        None => None,
+    };
+
+    // identifiers — each linked to the person when there is one
+    let mut add_id = |etype: EType, label: &str, mut data: Value| -> Result<(nexus_core::Entity, bool), String> {
+        if etype.as_str() == "username" && data.get("origin").is_none() {
+            data["origin"] = json!("provided");
+        }
+        let out = store
+            .add_entity(case_id, NewEntity::new(etype, label).with_confidence(1.0).with_data(data))
+            .map_err(|e| e.to_string())?;
+        if !out.deduplicated {
+            let _ = store.render_doc(&out.entity.id);
+        }
+        if let Some(p) = &person {
+            link_once(store, case_id, &p.id, &out.entity.id, "uses", 0.9, "intake")?;
+        }
+        let created = !out.deduplicated;
+        made.push(json!({"id": out.entity.id, "etype": out.entity.etype, "label": out.entity.label, "created": created}));
+        Ok((out.entity, created))
+    };
+    let mut first_handle: Option<nexus_core::Entity> = None;
+    for u in &usernames {
+        let u = u.trim_start_matches('@');
+        if !nexus_core::resolve::is_valid_handle(u) {
+            continue;
+        }
+        let (e, _) = add_id(EType::Username, u, json!({}))?;
+        if first_handle.is_none() {
+            first_handle = Some(e);
+        }
+    }
+    for em in &emails {
+        add_id(EType::Email, &em.to_lowercase(), json!({}))?;
+    }
+    for ph in &phones {
+        add_id(EType::Phone, ph, json!({}))?;
+    }
+    for d in &list_of(body, "domains") {
+        add_id(EType::Domain, &d.to_lowercase(), json!({}))?;
+    }
+    for img in &list_of(body, "images") {
+        add_id(EType::Image, img, json!({"url": img}))?;
+    }
+
+    // hub results the caller already has: a finished job on the hub, or a
+    // snapshot in hand (the hub UI keeps the job; the lite engine is stateless)
+    let imported = match (jstr(body, "hub_job"), body.get("hub_snapshot").cloned()) {
+        (Some(job_id), _) => Some(import_hub_job(state, case_id, &job_id).await),
+        (None, Some(snapshot)) => Some(import_hub_snapshot(state, case_id, snapshot)),
+        _ => None,
+    };
+    let import_note = match imported {
+        Some(Ok(n)) => format!(" · hub: {n}"),
+        Some(Err(e)) => format!(" · hub import skipped ({e})"),
+        None => String::new(),
+    };
+
+    // run — a person gets the full ordered pathway; a lone handle gets the
+    // names behind it pulled first (that task chains into the investigation)
+    let task_id = if body.get("run").and_then(|r| r.as_bool()).unwrap_or(false) {
+        match (&person, &first_handle) {
+            (Some(p), _) => Some(state.tasks.spawn_task(case_id, "investigate", Some(p.id.clone()), json!({})).id.clone()),
+            (None, Some(h)) => Some(state.tasks.spawn_task(case_id, "link_names", Some(h.id.clone()), json!({})).id.clone()),
+            _ => None,
+        }
+    } else {
+        None
+    };
+    if task_id.is_some() {
+        state.bus.emit("task_update", case_id);
+    }
+    let anchor = person.as_ref().map(|p| (p.id.clone(), p.label.clone()));
+    let (anchor_id, anchor_label) = match &anchor {
+        Some((id, l)) => (Some(id.clone()), l.clone()),
+        None => first_handle.as_ref().map(|h| (Some(h.id.clone()), h.label.clone())).unwrap_or((None, String::new())),
+    };
+    let _ = store.add_timeline(
+        NewEvent::new(case_id, "intake", format!("intake: {anchor_label}"))
+            .with_entity(anchor_id.unwrap_or_default())
+            .with_detail(json!({
+                "usernames": usernames, "emails": emails, "phones": phones,
+                "domains": list_of(body, "domains"), "images": list_of(body, "images"),
+            }))
+            .with_source("intake"),
+    );
+    state.bus.emit("case_updated", case_id);
+    Ok(json!({
+        "person": person.as_ref().map(|p| json!({"id": p.id, "label": p.label})),
+        "entities": made,
+        "task_id": task_id,
+        "note": format!("{} entities recorded{import_note}", made.len()),
+    }))
+}
+
+/// POST /api/cases/{id}/intake — subject intake on an existing case.
+async fn intake_subject(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<String>,
+    Json(body): Json<Value>,
+) -> ApiResult<Response> {
+    require_case(&state, &id)?;
+    let out = apply_intake(&state, &id, &body).await.map_err(ApiError::Invalid)?;
+    Ok((StatusCode::CREATED, Json(out)).into_response())
+}
+
+/// POST /api/intake — case + subject in one call (the hub's "send to NEXUS").
+/// {case_name?, subject: {…intake fields…}, run?}
+async fn intake_new_case(
+    State(state): State<Arc<AppState>>,
+    Json(body): Json<Value>,
+) -> ApiResult<Response> {
+    let mut subject = body
+        .get("subject")
+        .cloned()
+        .ok_or_else(|| ApiError::Invalid("subject required".into()))?;
+    // `run` is accepted at the top level too — that is where the osint hub sends it
+    if let (Some(run), Some(o)) = (body.get("run"), subject.as_object_mut()) {
+        o.entry("run").or_insert_with(|| run.clone());
+    }
+    let case_name = jstr(&body, "case_name")
+        .or_else(|| jstr(&subject, "name"))
+        .or_else(|| {
+            subject.get("usernames").and_then(|u| u.as_array()).and_then(|a| a.first()).and_then(|x| x.as_str()).map(String::from)
+        })
+        .ok_or_else(|| ApiError::Invalid("case_name required".into()))?;
+    let case = state.store.create_case(case_name.trim(), "", &[])?;
+    let mut out = apply_intake(&state, &case.id, &subject).await.map_err(ApiError::Invalid)?;
+    out["case"] = json!(case);
+    state.bus.emit("case_updated", &case.id);
+    Ok((StatusCode::CREATED, Json(out)).into_response())
+}
+
+/// Fetch a finished job from the configured hub and ingest it.
+async fn import_hub_job(state: &Arc<AppState>, case_id: &str, job_id: &str) -> Result<String, String> {
+    let cfg = state.connectors();
+    let url = format!("{}/api/jobs/{}", cfg.hub_url.trim_end_matches('/'), job_id);
+    let mut req = state.http.get(&url).timeout(std::time::Duration::from_secs(15));
+    if let Some(t) = &cfg.hub_token {
+        req = req.bearer_auth(t);
+    }
+    let resp = req.send().await.map_err(|e| format!("hub unreachable: {e}"))?;
+    if !resp.status().is_success() {
+        return Err(format!("hub HTTP {}", resp.status()));
+    }
+    let snapshot: Value = resp.json().await.map_err(|e| format!("bad job JSON: {e}"))?;
+    ingest_snapshot(state, case_id, &snapshot)
+}
+
+/// Ingest a job snapshot the caller already holds (hub UI, lite engine).
+fn import_hub_snapshot(state: &Arc<AppState>, case_id: &str, snapshot: Value) -> Result<String, String> {
+    ingest_snapshot(state, case_id, &snapshot)
+}
+
+fn ingest_snapshot(state: &Arc<AppState>, case_id: &str, snapshot: &Value) -> Result<String, String> {
+    let job = crate::connectors::hub::parse_job(snapshot);
+    let flags = std::collections::HashMap::new();
+    let (summary, counts) = crate::connectors::hub::ingest_job(&state.store, case_id, None, &job, &flags, |_| {})?;
+    // a name typed into the hub names the person here
+    let person = crate::connectors::hub::attach_name(&state.store, case_id, &job)?;
+    let _ = state.store.add_timeline(
+        NewEvent::new(case_id, "import", format!("hub job {} imported", job.id))
+            .with_entity(person.map(|p| p.id).unwrap_or_default())
+            .with_detail(json!({"summary": summary, "entities": counts.entities, "filtered": counts.filtered}))
+            .with_source("hub"),
+    );
+    Ok(summary)
+}
+
+/// POST /api/cases/{id}/hub_import {job_id} | {snapshot} — pull a finished
+/// hub scan into the case (ranked hits, one profile per handle + platform).
+async fn hub_import(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<String>,
+    Json(body): Json<Value>,
+) -> ApiResult<Json<Value>> {
+    require_case(&state, &id)?;
+    let summary = match (jstr(&body, "job_id"), body.get("snapshot").cloned()) {
+        (Some(job_id), _) => import_hub_job(&state, &id, &job_id).await,
+        (None, Some(snapshot)) => import_hub_snapshot(&state, &id, snapshot),
+        _ => Err("job_id or snapshot required".into()),
+    }
+    .map_err(ApiError::Invalid)?;
+    state.bus.emit("case_updated", &id);
+    Ok(Json(json!({"ok": true, "summary": summary})))
+}
+
 // ──────────────────────────────────────────────────────────── admin/config ──
+
+// ───────────────────────────────────────────────────────── usage analytics ──
+
+/// Anonymous session hash: per-boot salt + client IP (X-Forwarded-For via the
+/// tunnel) + UA + date. Raw IPs are NEVER stored; hashes rotate daily.
+fn session_hash(state: &AppState, fwd_ip: Option<&str>, ua: Option<&str>) -> String {
+    use std::collections::hash_map::DefaultHasher;
+    use std::hash::{Hash, Hasher};
+    let mut h = DefaultHasher::new();
+    state.salt.hash(&mut h);
+    fwd_ip.unwrap_or("no-ip").hash(&mut h);
+    ua.unwrap_or("no-ua").hash(&mut h);
+    nexus_core::now_iso().get(..10).unwrap_or("").hash(&mut h);
+    format!("{:016x}", h.finish())
+}
+
+/// Record a usage event (never fails the request). Delivery surfaces:
+/// (1) SQLite aggregates/feed, (2) JSONL tail at data/usage-events.jsonl for
+/// the concierge system to tail, (3) optional USAGE_WEBHOOK_URL POST
+/// (fire-and-forget, 3s timeout).
+fn track(state: &AppState, session: &str, kind: &str, detail: &str) {
+    if let Err(e) = state.store.add_usage_event(session, kind, detail) {
+        tracing::debug!("usage track failed: {e}");
+    }
+    let row = serde_json::json!({
+        "ts": nexus_core::now_iso(),
+        "session_hash": session,
+        "kind": kind,
+        "detail": detail,
+    });
+    // JSONL tail (concierge picks this up)
+    if let Some(dir) = std::path::Path::new(&state.cfg.db_path).parent() {
+        let path = dir.join("usage-events.jsonl");
+        if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
+            use std::io::Write;
+            let _ = writeln!(f, "{row}");
+        }
+    }
+    // optional webhook (operator pipeline / concierge ingest)
+    let webhook = std::env::var("USAGE_WEBHOOK_URL").ok().filter(|u| !u.is_empty());
+    if let Some(url) = webhook {
+        let http = state.http.clone();
+        tokio::spawn(async move {
+            let _ = http
+                .post(&url)
+                .timeout(std::time::Duration::from_secs(3))
+                .json(&row)
+                .send()
+                .await;
+        });
+    }
+}
+
+fn client_info(req_headers: &axum::http::HeaderMap) -> (Option<String>, Option<String>) {
+    let fwd = req_headers
+        .get("x-forwarded-for")
+        .and_then(|v| v.to_str().ok())
+        .map(|v| v.split(',').next().unwrap_or(v).trim().to_string());
+    let ua = req_headers
+        .get("user-agent")
+        .and_then(|v| v.to_str().ok())
+        .map(String::from);
+    (fwd, ua)
+}
+
+/// Operator-only — usage stats are never public. Instances without a
+/// configured NEXUS_TOKEN serve no stats at all (public demos).
+async fn stats_summary(
+    State(state): State<Arc<AppState>>,
+    req_headers: axum::http::HeaderMap,
+) -> ApiResult<Json<Value>> {
+    let expected = std::env::var("NEXUS_TOKEN").ok().filter(|t| !t.trim().is_empty());
+    let Some(expected) = expected else {
+        return Err(ApiError::Invalid(
+            "usage stats disabled on this instance (no operator token configured)".into(),
+        ));
+    };
+    let ok = req_headers
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.strip_prefix("Bearer "))
+        .map(|given| given == expected)
+        .unwrap_or(false);
+    if !ok {
+        return Err(ApiError::Invalid("operator token required".into()));
+    }
+    let summary = state.store.usage_summary(14)?;
+    Ok(Json(serde_json::to_value(summary).unwrap_or(Value::Null)))
+}
+
+async fn stats_recent(
+    State(state): State<Arc<AppState>>,
+    req_headers: axum::http::HeaderMap,
+) -> ApiResult<Json<Value>> {
+    // operator-only: requires the instance to run with NEXUS_TOKEN AND the
+    // caller to present it. Tokenless instances (public demo) are always locked.
+    let expected = std::env::var("NEXUS_TOKEN").ok().filter(|t| !t.trim().is_empty());
+    let Some(expected) = expected else {
+        return Err(ApiError::Invalid(
+            "activity feed disabled on this instance (no operator token configured)".into(),
+        ));
+    };
+    let ok = req_headers
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.strip_prefix("Bearer "))
+        .map(|given| given == expected)
+        .unwrap_or(false);
+    if !ok {
+        return Err(ApiError::Invalid("operator token required".into()));
+    }
+    let events = state.store.usage_recent(50)?;
+    Ok(Json(json!({ "events": events })))
+}
+
+// ─────────────────────────────────────────────── stories & suggestions ──
+
+fn effort_of(cfg: &crate::config::ConnectorCfg) -> String {
+    if cfg.glm_reasoning_effort.is_empty() {
+        "high".to_string()
+    } else {
+        cfg.glm_reasoning_effort.clone()
+    }
+}
+
+/// POST /api/cases/{id}/story {entity_id} — GLM-generated investigation
+/// story for a person: blurb onto the entity + article entity with the piece.
+async fn case_story(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<String>,
+    req_headers: axum::http::HeaderMap,
+    Json(body): Json<Value>,
+) -> ApiResult<Json<Value>> {
+    let cfg = state.connectors();
+    if !crate::connectors::glm::key_present(&cfg) {
+        return Err(ApiError::Invalid(
+            "story generation unavailable: GLM_API_KEY not configured on this instance".into(),
+        ));
+    }
+    let case = require_case(&state, &id)?;
+    let entity_id = jstr(&body, "entity_id").ok_or_else(|| ApiError::Invalid("entity_id required".into()))?;
+    let person = require_entity(&state, &entity_id)?;
+    if person.etype.as_str() != "person" {
+        return Err(ApiError::Invalid("story target must be a person entity".into()));
+    }
+
+    // compact digest: person relations + candidate handles + their hit counts
+    let g = nexus_core::load_graph(&state.store, &id)?;
+    let mut lines: Vec<String> = Vec::new();
+    let mut cand_hits: Vec<(String, Vec<String>)> = Vec::new();
+    for edge in &g.edges {
+        if edge.src == person.id {
+            let target = g.node(&edge.dst);
+            let Some(t) = target else { continue };
+            if t.data.get("method").and_then(|m| m.as_str()) == Some("person_sweep") {
+                let mut hits = Vec::new();
+                for e2 in &g.edges {
+                    if e2.src == t.id {
+                        if let Some(h) = g.node(&e2.dst) {
+                            if h.data.get("url").is_some() {
+                                hits.push(format!("{} ({})", g.label(&h.id), h.data.get("url").and_then(|u| u.as_str()).unwrap_or("")));
+                            }
+                        }
+                    }
+                }
+                if !hits.is_empty() {
+                    cand_hits.push((t.label.clone(), hits.clone()));
+                }
+                lines.push(format!("- derived handle {}: {} profile hits", t.label, hits.len()));
+            } else {
+                lines.push(format!("- {} {} [{}]", edge.rel, g.label(&edge.dst), edge.source.as_deref().unwrap_or("")));
+            }
+        }
+    }
+    for (cand, hits) in cand_hits.iter().take(6) {
+        lines.push(format!("- handle “{cand}” evidence: {}",  hits.join("; ")));
+    }
+    let digest = format!("case: {}
+findings:
+{}", case.name, lines.join("
+"));
+
+    let story = crate::connectors::glm::story(&state.http, &cfg, &person.label, &digest)
+        .await
+        .map_err(|e| ApiError::Internal(format!("story generation failed: {e}")))?;
+
+    // blurb onto the person + article entity with the full piece
+    let mut data = person.data.clone();
+    if let Some(obj) = data.as_object_mut() {
+        obj.insert("story_blurb".into(), json!(story.blurb));
+    }
+    state.store.update_entity(&person.id, EntityPatch {
+        label: None, data: Some(data), pinned: None, confidence: None,
+    })?;
+    let art = state.store.add_entity(
+        &id,
+        NewEntity::new(EType::Article, format!("Story — {}", person.label))
+            .with_confidence(0.9)
+            .with_data(json!({"person": person.label, "generated_by": cfg.glm_model})),
+    )?;
+    // every generation is SAVED: timestamped section appended to the doc,
+    // generation metadata accumulated on the entity
+    let stamp = nexus_core::now_iso();
+    let existing = state.store.get_doc(&art.entity.id)?.unwrap_or_default();
+    let mut doc = existing;
+    if !doc.is_empty() {
+        doc.push_str("\n\n---\n\n");
+    }
+    doc.push_str(&format!(
+        "<!-- generation {} | model {} | effort {} -->\n{}",
+        stamp, cfg.glm_model, effort_of(&cfg), story.story_md
+    ));
+    let _ = state.store.set_doc(&art.entity.id, &doc);
+    {
+        let mut art_data = art.entity.data.clone();
+        if let Some(obj) = art_data.as_object_mut() {
+            let gens = obj.entry("generations".to_string()).or_insert_with(|| json!([]));
+            if let Some(arr) = gens.as_array_mut() {
+                arr.push(json!({
+                    "ts": stamp,
+                    "model": cfg.glm_model,
+                    "effort": effort_of(&cfg),
+                    "chars": story.story_md.len(),
+                }));
+            }
+        }
+        let _ = state.store.update_entity(&art.entity.id, EntityPatch {
+            label: None, data: Some(art_data), pinned: None, confidence: None,
+        });
+    }
+    // interesting-data feed: story generations reach the concierge too
+    let (fwd, ua) = client_info(&req_headers);
+    let sess = session_hash(&state, fwd.as_deref(), ua.as_deref());
+    track(&state, &sess, "story", &format!("{} via {} ({})", person.label, cfg.glm_model, effort_of(&cfg)));
+    let _ = state.store.add_relation(
+        NewRelation::new(&id, &person.id, &art.entity.id, "mentions")
+            .with_confidence(1.0)
+            .with_source("glm-story"),
+    );
+    let _ = state.store.add_timeline(
+        NewEvent::new(&id, "story", format!("GLM story generated for {}", person.label))
+            .with_entity(person.id.clone())
+            .with_source("glm"),
+    );
+    state.bus.emit("case_updated", &id);
+    Ok(Json(json!({
+        "blurb": story.blurb,
+        "story_md": story.story_md,
+        "article_id": art.entity.id,
+    })))
+}
+
+/// GET /api/cases/{id}/suggestions/{entity_id} — pseudonym + overlap leads.
+async fn entity_suggestions(
+    State(state): State<Arc<AppState>>,
+    Path((id, entity_id)): Path<(String, String)>,
+) -> ApiResult<Json<Value>> {
+    let e = require_entity(&state, &entity_id)?;
+    let g = nexus_core::load_graph(&state.store, &id)?;
+    let linked: std::collections::HashSet<&str> = g
+        .edges
+        .iter()
+        .filter(|r| r.src == entity_id || r.dst == entity_id)
+        .map(|r| if r.src == entity_id { r.dst.as_str() } else { r.src.as_str() })
+        .collect();
+
+    // pseudonyms: similar labels, same-ish type, not already linked
+    let mut pseudonyms: Vec<Value> = Vec::new();
+    for n in &g.nodes {
+        if n.id == entity_id || linked.contains(n.id.as_str()) {
+            continue;
+        }
+        if !matches!(n.etype.as_str(), "username" | "alias" | "person") {
+            continue;
+        }
+        let sim = nexus_core::similarity(&e.label, &n.label);
+        if (0.68..0.995).contains(&sim) {
+            pseudonyms.push(json!({"entity_id": n.id, "label": n.label, "similarity": sim}));
+        }
+    }
+    pseudonyms.sort_by(|a, b| {
+        b["similarity"].as_f64().unwrap_or(0.0)
+            .partial_cmp(&a["similarity"].as_f64().unwrap_or(0.0))
+            .unwrap_or(std::cmp::Ordering::Equal)
+    });
+    pseudonyms.truncate(6);
+
+    // overlaps: entities sharing a neighbor with our entity (friend/overlap shape)
+    let my_neighbors: std::collections::HashSet<&str> = linked.clone();
+    let mut overlap_score: std::collections::HashMap<&str, Vec<String>> = std::collections::HashMap::new();
+    for r in &g.edges {
+        if my_neighbors.contains(r.src.as_str()) && my_neighbors.contains(r.dst.as_str()) {
+            continue;
+        }
+        let (anchor, other) = if my_neighbors.contains(r.src.as_str()) {
+            (r.dst.as_str(), r.src.as_str())
+        } else if my_neighbors.contains(r.dst.as_str()) {
+            (r.src.as_str(), r.dst.as_str())
+        } else {
+            continue;
+        };
+        // other is 2 hops away via anchor: candidate overlap entity
+        for r2 in &g.edges {
+            let partner = if r2.src == other { r2.dst.as_str() } else if r2.dst == other { r2.src.as_str() } else { continue };
+            if partner == entity_id || my_neighbors.contains(partner) || partner == other {
+                continue;
+            }
+            let via_label = g.label(anchor);
+            overlap_score
+                .entry(partner)
+                .or_default()
+                .push(format!("via {} ({})", via_label, r.rel));
+        }
+    }
+    let mut overlaps: Vec<Value> = overlap_score
+        .into_iter()
+        .filter(|(_, v)| v.len() >= 2)
+        .map(|(eid, via)| json!({"entity_id": eid, "label": g.label(eid), "shared": via.len(), "via": via.into_iter().take(3).collect::<Vec<_>>()}))
+        .collect();
+    overlaps.sort_by(|a, b| b["shared"].as_i64().unwrap_or(0).cmp(&a["shared"].as_i64().unwrap_or(0)));
+    overlaps.truncate(6);
+
+    Ok(Json(json!({ "pseudonyms": pseudonyms, "overlaps": overlaps })))
+}
+
+// ─────────────────────────────────────── coverage / monitors / batch ──
+
+async fn entity_coverage(
+    State(state): State<Arc<AppState>>,
+    Path((id, entity_id)): Path<(String, String)>,
+) -> ApiResult<Json<Value>> {
+    require_case(&state, &id)?;
+    let tasks: Vec<(String, String, Option<String>)> = state
+        .tasks
+        .list(Some(&id), 200)
+        .iter()
+        .map(|t| (t.kind.clone(), t.status.lock().unwrap().clone(), t.target.clone()))
+        .collect();
+    let report = crate::coverage::coverage_for(&state.store, &id, &entity_id, &tasks)
+        .map_err(ApiError::Internal)?;
+    Ok(Json(report))
+}
+
+async fn entity_breaches(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<String>,
+) -> Json<Value> {
+    let Ok(entity) = require_entity(&state, &id) else {
+        return Json(json!({"error": "entity not found"}));
+    };
+    let cfg = state.connectors();
+    match entity.etype.as_str() {
+        "email" => {
+            let out = crate::connectors::breaches::email_breaches(&state.http, &cfg, &entity.label).await;
+            match out {
+                Ok(v) => Json(v),
+                Err(e) => Json(json!({"error": e})),
+            }
+        }
+        "username" | "alias" => Json(json!({
+            "source": "flowsint",
+            "hint": format!("run ▶ flowsint enrich on this handle — username_to_dehashed covers breach corpora (flowsint instance needs a DeHashed key)"),
+        })),
+        _ => Json(json!({"error": "breach lookups apply to email and username entities"})),
+    }
+}
+
+async fn list_monitors(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<String>,
+) -> Json<Value> {
+    require_case(&state, &id).ok();
+    Json(json!({ "monitors": crate::monitors::list(&state, Some(&id)) }))
+}
+
+async fn create_monitor(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<String>,
+    Json(body): Json<Value>,
+) -> ApiResult<Response> {
+    require_case(&state, &id)?;
+    let entity_id = jstr(&body, "entity_id").ok_or_else(|| ApiError::Invalid("entity_id required".into()))?;
+    require_entity(&state, &entity_id)?;
+    let kind = jstr(&body, "kind").unwrap_or_else(|| "person_sweep".into());
+    if !matches!(kind.as_str(), "person_sweep" | "hub_scan") {
+        return Err(ApiError::Invalid("kind must be person_sweep or hub_scan".into()));
+    }
+    let interval = body.get("interval_hours").and_then(|v| v.as_u64()).unwrap_or(24).max(1);
+    let m = crate::monitors::create(&state, &id, &entity_id, &kind, interval);
+    state.bus.emit("case_updated", &id);
+    Ok((StatusCode::CREATED, Json(json!({"monitor": m}))).into_response())
+}
+
+async fn delete_monitor(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<String>,
+) -> ApiResult<Json<Value>> {
+    let ok = crate::monitors::delete(&state, &id);
+    if ok {
+        Ok(Json(json!({"ok": true})))
+    } else {
+        Err(ApiError::NotFound(format!("monitor {id}")))
+    }
+}
+
+/// A bare batch line: an email or phone by shape, otherwise a person's name.
+fn sniff_etype(label: &str) -> &'static str {
+    static EMAIL_RE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    let email = EMAIL_RE.get_or_init(|| regex::Regex::new(r"^[^@\s]+@[^@\s]+\.[^@\s]{2,}$").unwrap());
+    let l = label.trim();
+    if email.is_match(l) {
+        "email"
+    } else if l.starts_with('+') && l.chars().filter(|c| c.is_ascii_digit()).count() >= 7 {
+        "phone"
+    } else {
+        "person"
+    }
+}
+
+/// POST /api/cases/{id}/batch {csv, sweep?} — bulk person/handle intake.
+/// CSV: header row optional; each row = name (→ person) or "etype,label".
+async fn batch_intake(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<String>,
+    Json(body): Json<Value>,
+) -> ApiResult<Json<Value>> {
+    require_case(&state, &id)?;
+    let csv = jstr(&body, "csv").ok_or_else(|| ApiError::Invalid("csv required".into()))?;
+    let sweep = body.get("sweep").and_then(|s| s.as_bool()).unwrap_or(true);
+    let mut queued = Vec::new();
+    let mut skipped = 0usize;
+    for (i, line) in csv.lines().map(|l| l.trim()).enumerate() {
+        if line.is_empty() || queued.len() >= 25 {
+            if queued.len() >= 25 { skipped += 1; }
+            continue;
+        }
+        let (etype_s, label) = if i == 0
+            && line.to_lowercase().contains(',')
+            && line.split(',').next().unwrap().trim().eq_ignore_ascii_case("etype")
+        {
+            skipped += 0; // header row
+            continue;
+        } else if line.contains(',') {
+            let mut it = line.splitn(2, ',');
+            let t = it.next().unwrap_or("person").trim().to_lowercase();
+            let l = it.next().unwrap_or("").trim().to_string();
+            match t.as_str() {
+                "person" | "username" | "email" | "phone" | "domain" | "alias" => (t, l),
+                _ => ("person".to_string(), line.to_string()),
+            }
+        } else {
+            // a bare line is a name unless it is shaped like an identifier
+            (sniff_etype(line).to_string(), line.to_string())
+        };
+        if label.is_empty() {
+            skipped += 1;
+            continue;
+        }
+        let Ok(AddOutcome { entity, deduplicated: _ }) = state.store.add_entity(
+            &id,
+            NewEntity::new(EType::from_str(&etype_s).unwrap_or(EType::Person), &label)
+                .with_confidence(0.9),
+        ) else {
+            skipped += 1;
+            continue;
+        };
+        let _ = state.store.render_doc(&entity.id);
+        // a name gets the full ordered pathway; identifiers get the scan that fits
+        let kind = match etype_s.as_str() {
+            "person" => "investigate",
+            "username" | "alias" => "hub_scan",
+            "email" => "email_waterfall",
+            "phone" => "hub_scan",
+            _ => "web_pivots",
+        };
+        if !sweep && kind != "web_pivots" {
+            queued.push(json!({"entity_id": entity.id, "label": label, "etype": etype_s, "task_id": null, "task_kind": null}));
+            continue;
+        }
+        let rec = state.tasks.spawn_task(&id, &kind, Some(entity.id.clone()), json!({}));
+        queued.push(json!({"entity_id": entity.id, "label": label, "etype": etype_s, "task_id": rec.id, "task_kind": kind}));
+        state.bus.emit("task_update", &id);
+    }
+    // contract: `queued` is a count; `rows` carries one entry per parsed line
+    Ok(Json(json!({ "queued": queued.len(), "rows": queued, "skipped": skipped })))
+}
+
+/// GET /api/cases/{id}/dossier.csv — spreadsheet-friendly flat export.
+async fn dossier_csv(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<String>,
+) -> ApiResult<Response> {
+    require_case(&state, &id)?;
+    let nodes = state.store.list_entities(&id)?;
+    let edges = state.store.list_relations(&id)?;
+    let mut out = String::from("type,id,label,etype,confidence,pinned,url,related_to,relation,source
+");
+    let labels: std::collections::HashMap<String, String> =
+        nodes.iter().map(|n| (n.id.clone(), n.label.clone())).collect();
+    for n in &nodes {
+        let url = n.data.get("url").and_then(|u| u.as_str()).unwrap_or("");
+        let esc = |s: &str| format!("\"{}\"", s.replace('"', "\"\""));
+        out.push_str(&format!(
+            "entity,{},{},{},{},{},{},,,
+",
+            n.id, esc(&n.label), n.etype, n.confidence, n.pinned, esc(url)
+        ));
+    }
+    for e in &edges {
+        let esc = |s: &str| format!("\"{}\"", s.replace('"', "\"\""));
+        out.push_str(&format!(
+            "relation,{},{},{},,,,,{},{},
+",
+            e.id,
+            esc(labels.get(&e.src).map(|s| s.as_str()).unwrap_or(&e.src)),
+            esc(labels.get(&e.dst).map(|s| s.as_str()).unwrap_or(&e.dst)),
+            e.rel,
+            esc(e.source.as_deref().unwrap_or(""))
+        ));
+    }
+    Ok((
+        [(header::CONTENT_TYPE, "text/csv; charset=utf-8")],
+        out,
+    )
+        .into_response())
+}
+
+/// GET /api/cases/{id}/identity/{person_id} — ranked candidate handles.
+async fn person_identity(
+    State(state): State<Arc<AppState>>,
+    Path((id, entity_id)): Path<(String, String)>,
+) -> ApiResult<Json<Value>> {
+    require_case(&state, &id)?;
+    let person = require_entity(&state, &entity_id)?;
+    if person.etype.as_str() != "person" {
+        return Err(ApiError::Invalid("identity scoring targets a person".into()));
+    }
+    let g = nexus_core::load_graph(&state.store, &id).map_err(ApiError::from)?;
+    let candidates = crate::connectors::identity::handles_of(&g, &entity_id);
+    // anchors are read off the graph inside score() — registrations, gravatar
+    let scored = crate::connectors::identity::score(&g, &person, None, &[], &[], &candidates);
+    let email_label = crate::connectors::identity::emails_of(&g, &entity_id).first().map(|e| e.label.clone());
+    Ok(Json(json!({
+        "person": {"id": person.id, "label": person.label},
+        "email": email_label,
+        "ranked": scored.iter().map(|s| json!({
+            "entity_id": s.entity_id, "label": s.label, "score": s.score,
+            "verdict": s.verdict, "signals": s.signals,
+        })).collect::<Vec<_>>(),
+    })))
+}
 
 async fn privacy_md() -> Response {
     // serve the repo's PRIVACY.md (guide links here)
@@ -927,18 +1819,26 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/archon/ask", post(archon_ask))
         .route("/archon/push_case", post(archon_push_case))
         .route("/admin/config", post(admin_config))
+        .route("/stats/summary", get(stats_summary))
+        .route("/cases/:id/story", post(case_story))
+.route("/cases/:id/suggestions/:entity_id", get(entity_suggestions))
+        .route("/cases/:id/coverage/:entity_id", get(entity_coverage))
+        .route("/cases/:id/identity/:entity_id", get(person_identity))
+        .route("/cases/:id/monitors", get(list_monitors).post(create_monitor))
+        .route("/monitors/:id", delete(delete_monitor))
+        .route("/cases/:id/batch", post(batch_intake))
+        .route("/cases/:id/intake", post(intake_subject))
+        .route("/cases/:id/hub_import", post(hub_import))
+        .route("/intake", post(intake_new_case))
+        .route("/cases/:id/dossier.csv", get(dossier_csv))
+        .route("/entities/:id/breaches", get(entity_breaches))
+        .route("/stats/recent", get(stats_recent))
         .route("/privacy.md", get(privacy_md))
         .with_state(state);
 
-    // optional bearer-token gate (NEXUS_TOKEN set → required on /api except health)
-    let with_api = match std::env::var("NEXUS_TOKEN") {
-        Ok(tok) if !tok.trim().is_empty() => Router::new()
-            .nest("/api", api.layer(middleware::from_fn(move |req: Request, next: Next| {
-                let tok = tok.clone();
-                async move { check_token(req, next, tok).await }
-            }))),
-        _ => Router::new().nest("/api", api),
-    }
+    // privacy gate — token when NEXUS_TOKEN is set; search never public
+    let with_api = Router::new()
+        .nest("/api", api.layer(middleware::from_fn(gate)))
     .layer(CorsLayer::permissive());
     match std::env::var("NEXUS_WEB_DIST")
         .map(PathBuf::from)
@@ -962,28 +1862,114 @@ pub fn router(state: Arc<AppState>) -> Router {
     }
 }
 
-/// Bearer-token gate: `Authorization: Bearer $NEXUS_TOKEN`. `/api/health`
-/// stays open so the UI can show server status before a token is entered.
-async fn check_token(req: Request, next: Next, token: String) -> Response {
-    // nest() strips the /api prefix before middleware runs — accept both forms
-    let path = req.uri().path();
-    if path == "/api/health" || path == "/health" {
-        return next.run(req).await;
-    }
-    let ok = req
-        .headers()
+fn bearer(req: &Request) -> Option<&str> {
+    req.headers()
         .get(AUTHORIZATION)
         .and_then(|v| v.to_str().ok())
         .and_then(|v| v.strip_prefix("Bearer "))
-        .map(|given| given == token)
-        .unwrap_or(false);
-    if ok {
-        next.run(req).await
-    } else {
-        (
+        .filter(|t| !t.is_empty())
+}
+
+/// Routes that spend real resources or touch personal data: scanners, paid
+/// decision APIs, agent runs. (nest() strips `/api` — both forms accepted.)
+fn is_search(method: &axum::http::Method, path: &str) -> bool {
+    if method != axum::http::Method::POST {
+        return false;
+    }
+    let p = path.trim_start_matches("/api");
+    let last = p.rsplit('/').next().unwrap_or("");
+    matches!(
+        last,
+        "tasks" | "batch" | "intake" | "hub_import" | "ask" | "story" | "monitors" | "triage"
+    )
+}
+
+/// A page on some other site must not ride the local trust: a browser is a
+/// loopback peer too, and it always sends `Origin` on a cross-site write. A
+/// missing `Origin` (curl, the desktop shell's own requests), a loopback or
+/// `*.localhost` page (the hub UI on another port, the tauri webview), or the
+/// API's own host all pass; `https://evil.example` does not.
+fn origin_local(req: &Request) -> bool {
+    let Some(origin) = req.headers().get(axum::http::header::ORIGIN).and_then(|v| v.to_str().ok()) else {
+        return true;
+    };
+    let Ok(uri) = origin.parse::<axum::http::Uri>() else {
+        return false;
+    };
+    let host = uri.host().unwrap_or("").trim_matches(|c| c == '[' || c == ']');
+    let loopback_host = host.eq_ignore_ascii_case("localhost")
+        || host.ends_with(".localhost")
+        || host.parse::<std::net::IpAddr>().map(|ip| ip.is_loopback()).unwrap_or(false);
+    loopback_host
+        || req
+            .headers()
+            .get(axum::http::header::HOST)
+            .and_then(|h| h.to_str().ok())
+            .zip(uri.authority().map(|a| a.as_str()))
+            .map(|(h, a)| h.eq_ignore_ascii_case(a))
+            .unwrap_or(false)
+}
+
+/// A direct local session (desktop shell, curl on the box): loopback peer and
+/// no proxy headers. Anything behind cloudflared / nginx carries forwarding
+/// headers and is treated as public.
+fn trusted_local(req: &Request) -> bool {
+    const PROXY_HEADERS: &[&str] = &[
+        "x-forwarded-for", "x-real-ip", "forwarded", "cf-connecting-ip", "cf-ray", "true-client-ip",
+    ];
+    if PROXY_HEADERS.iter().any(|h| req.headers().contains_key(*h)) {
+        return false;
+    }
+    if !origin_local(req) {
+        return false;
+    }
+    match req.extensions().get::<axum::extract::ConnectInfo<std::net::SocketAddr>>() {
+        Some(axum::extract::ConnectInfo(addr)) => addr.ip().is_loopback(),
+        None => false,
+    }
+}
+
+/// Privacy gate for `/api`.
+///
+/// - `NEXUS_TOKEN` set → every route but health needs `Authorization: Bearer`.
+/// - Otherwise an anonymous caller may only read. Search routes (see
+///   [`is_search`]) and every other write need the token, a trusted-local
+///   connection, or an explicit `NEXUS_PUBLIC_SEARCH=1`. Search is what costs
+///   scanners, quota and other people's data — it does not ship open to the
+///   internet; a public instance can still show a curated case read-only.
+async fn gate(req: Request, next: Next) -> Response {
+    // nest() strips the /api prefix before middleware runs — accept both forms
+    let path = req.uri().path().to_string();
+    if path == "/api/health" || path == "/health" {
+        return next.run(req).await;
+    }
+    let token = std::env::var("NEXUS_TOKEN").ok().filter(|t| !t.trim().is_empty());
+    if token.as_deref().is_some_and(|t| bearer(&req) == Some(t)) {
+        return next.run(req).await;
+    }
+    if token.is_some() {
+        return (
             StatusCode::UNAUTHORIZED,
             Json(json!({"error": "missing or invalid bearer token (set it in Settings)"})),
         )
-            .into_response()
+            .into_response();
     }
+    let open = std::env::var("NEXUS_PUBLIC_SEARCH").map(|v| v == "1").unwrap_or(false);
+    let is_get = req.method() == axum::http::Method::GET;
+    if !open && !trusted_local(&req) && !is_get {
+        let search = is_search(req.method(), &path);
+        return (
+            StatusCode::UNAUTHORIZED,
+            Json(json!({
+                "error": if search {
+                    "search is private on this instance — it has no access token yet (the operator sets NEXUS_TOKEN); viewing stays open"
+                } else {
+                    "this instance is read-only: no access token is configured for it yet (the operator sets NEXUS_TOKEN)"
+                },
+                "code": if search { "search_private" } else { "read_only" },
+            })),
+        )
+            .into_response();
+    }
+    next.run(req).await
 }

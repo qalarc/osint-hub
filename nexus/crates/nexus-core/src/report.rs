@@ -337,6 +337,7 @@ pub fn rel_sentence(rel: &str, a: &str, b: &str) -> String {
     let (x, y) = (format!("«{a}»"), format!("«{b}»"));
     match rel {
         "uses" => format!("{x} uses account {y}"),
+        "has_profile" => format!("{x} has the profile {y}"),
         "owns" => format!("{x} owns {y}"),
         "resolves_to" => format!("{x} resolves to {y}"),
         "subdomain_of" => format!("{x} is a subdomain of {y}"),

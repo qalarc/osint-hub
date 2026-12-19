@@ -152,6 +152,36 @@ pub async fn worker(state: Arc<AppState>, mut rx: mpsc::Receiver<Arc<TaskRec>>) 
     }
 }
 
+/// Operator-facing note that reaches the concierge tail without a session.
+pub fn usage_note(state: &crate::state::AppState, kind: &str, detail: &str) {
+    let row = json!({
+        "ts": nexus_core::now_iso(),
+        "session_hash": "system",
+        "kind": kind,
+        "detail": detail,
+    });
+    if let Some(dir) = std::path::Path::new(&state.cfg.db_path).parent() {
+        let path = dir.join("usage-events.jsonl");
+        if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
+            use std::io::Write;
+            let _ = writeln!(f, "{row}");
+        }
+    }
+    let webhook = std::env::var("USAGE_WEBHOOK_URL").ok().filter(|u| !u.is_empty());
+    if let Some(url) = webhook {
+        let payload = row.clone();
+        tokio::spawn(async move {
+            let client = reqwest::Client::new();
+            let _ = client
+                .post(&url)
+                .timeout(std::time::Duration::from_secs(3))
+                .json(&payload)
+                .send()
+                .await;
+        });
+    }
+}
+
 /// Worker entry — public because the dispatcher in state.rs invokes it.
 pub async fn run_task_public(state: Arc<AppState>, rec: Arc<TaskRec>) {
     run_task(state, rec).await;
@@ -172,6 +202,10 @@ async fn run_task(state: Arc<AppState>, rec: Arc<TaskRec>) {
 
     let outcome: Result<(String, crate::connectors::IngestCounts), String> = match kind {
         "hub_scan" => run_hub_scan(&state, &cfg, &rec, target.as_ref()).await,
+        "investigate" => run_investigate(&state, &cfg, &rec, target.as_ref()).await,
+        "link_names" => run_link_names(&state, &cfg, &rec, target.as_ref()).await,
+        "person_sweep" => run_person_sweep(&state, &cfg, &rec, target.as_ref()).await,
+        "email_waterfall" => run_email_waterfall(&state, &cfg, &rec, target.as_ref()).await,
         "flowsint_enrich" => run_flowsint(&state, &cfg, &rec, target.as_ref()).await,
         "openplanter_research" => run_openplanter(&state, &cfg, &rec, target.as_ref(), &case_slug).await,
         "archon_ground" => run_archon(&state, &cfg, &rec, target.as_ref()).await,
@@ -195,6 +229,1023 @@ async fn run_task(state: Arc<AppState>, rec: Arc<TaskRec>) {
     *rec.finished_at.lock().unwrap() = Some(nexus_core::now_iso());
     state.bus.emit("task_update", &rec.case_id);
     state.bus.emit("case_updated", &rec.case_id);
+    crate::monitors::after_task(&state, rec.as_ref()).await;
+}
+
+
+// ───────────────────────────────── shared investigation steps ─────────────
+// The ordered pathway every person investigation walks (CONTRACT §5):
+//   anchors  — what the subject's own emails/phones already reveal
+//   names    — handles discovered by searching the name
+//   handles  — pattern candidates derived from the name
+//   sweep    — each handle through the hub (ranked, soft-404s filtered)
+//   enrich   — pull the name/avatar behind the best profiles, link them
+//   correlate— score which handles are really the subject; write pivots
+
+fn logf<'a>(rec: &'a Arc<TaskRec>) -> impl FnMut(&str) + 'a {
+    move |m: &str| log_line(rec, "info", m)
+}
+
+fn source_for(origin: &str) -> &'static str {
+    match origin {
+        "provided" => "intake",
+        "name_search" => "name_search",
+        "linked" => "profile_link",
+        _ => "person_sweep",
+    }
+}
+
+/// Find-or-create the handle entity and link it to the person. An existing
+/// origin is never overwritten — an analyst-supplied handle stays supplied.
+fn ensure_handle(
+    state: &Arc<AppState>,
+    case_id: &str,
+    person: &nexus_core::Entity,
+    handle: &str,
+    origin: &str,
+    extra: Value,
+) -> Result<nexus_core::Entity, String> {
+    let store = &state.store;
+    let mut ent = match store.find_entity(case_id, "username", handle).map_err(|e| e.to_string())? {
+        Some(e) => e,
+        None => {
+            let mut data = json!({"origin": origin, "derived_from": person.label});
+            if origin == "derived" {
+                data["method"] = json!("person_sweep"); // candidate marker the UI folds
+            }
+            if let (Some(o), Some(x)) = (data.as_object_mut(), extra.as_object()) {
+                for (k, v) in x {
+                    o.insert(k.clone(), v.clone());
+                }
+            }
+            let out = store
+                .add_entity(case_id, nexus_core::NewEntity::new(nexus_core::EType::Username, handle).with_confidence(0.5).with_data(data))
+                .map_err(|e| e.to_string())?;
+            let _ = store.render_doc(&out.entity.id);
+            out.entity
+        }
+    };
+    if ent.data.get("origin").is_none() {
+        let mut data = ent.data.clone();
+        if let Some(o) = data.as_object_mut() {
+            o.insert("origin".into(), json!(origin));
+            o.insert("derived_from".into(), json!(person.label));
+            if let Some(x) = extra.as_object() {
+                for (k, v) in x {
+                    o.insert(k.clone(), v.clone());
+                }
+            }
+        }
+        ent = store.update_entity(&ent.id, nexus_core::EntityPatch {
+            label: None, data: Some(data), pinned: None, confidence: None,
+        }).map_err(|e| e.to_string())?;
+    }
+    let origin = crate::connectors::identity::origin_of(&ent).to_string();
+    let linked = store
+        .list_entity_relations(&person.id)
+        .map(|rs| rs.iter().any(|r| r.src == person.id && r.dst == ent.id && r.rel == "uses"))
+        .unwrap_or(false);
+    if !linked {
+        store
+            .add_relation(
+                nexus_core::NewRelation::new(case_id, &person.id, &ent.id, "uses")
+                    .with_confidence(crate::connectors::identity::base_confidence(&origin))
+                    .with_source(source_for(&origin))
+                    .with_evidence(json!({"origin": origin, "of": person.label})),
+            )
+            .map_err(|e| e.to_string())?;
+    }
+    Ok(ent)
+}
+
+/// Swept before? Only a hub scan counts: the stamp it leaves on the handle,
+/// or (older records) a profile edge the hub itself drew. Evidence from other
+/// sources — a name-search note, a pivot — says nothing about a sweep.
+fn already_swept(store: &Store, handle: &nexus_core::Entity) -> bool {
+    if handle.data.get("swept_at").is_some() {
+        return true;
+    }
+    store
+        .list_entity_relations(&handle.id)
+        .map(|rs| {
+            rs.iter().any(|r| {
+                r.src == handle.id
+                    && r.rel == crate::connectors::hub::REL_HAS_PROFILE
+                    && r.source.as_deref().is_some_and(|s| s.starts_with("hub:"))
+            })
+        })
+        .unwrap_or(false)
+}
+
+/// Who vouched for this handle? Nobody → it is a guess and gets the fast pass.
+fn vouched(handle: &nexus_core::Entity) -> bool {
+    matches!(crate::connectors::identity::origin_of(handle), "provided" | "linked")
+        || handle.data.get("name_match").and_then(|m| m.as_bool()) == Some(true)
+}
+
+/// A name-search hit is a profile in its own right: one node per (handle,
+/// platform) carrying the display name it publishes, hung off the handle.
+fn name_hit_profile(
+    state: &Arc<AppState>,
+    case_id: &str,
+    handle: &nexus_core::Entity,
+    hit: &crate::connectors::namesearch::NameHit,
+    url: &str,
+    matched: bool,
+) -> Result<(), String> {
+    use crate::connectors::hub::REL_HAS_PROFILE;
+    let store = &state.store;
+    let conf = if matched { 0.8 } else { 0.5 };
+    let label = format!("{} @ {}", hit.handle, hit.platform);
+    let out = store
+        .add_entity(
+            case_id,
+            nexus_core::NewEntity::new(nexus_core::EType::SocialProfile, &label)
+                .with_confidence(conf)
+                .with_data(json!({
+                    "platform": hit.platform, "host": hit.platform, "url": url,
+                    "username": hit.handle, "source": "name_search",
+                })),
+        )
+        .map_err(|e| e.to_string())?;
+    let _ = store.render_doc(&out.entity.id);
+    crate::connectors::enrich::attach(
+        store,
+        &out.entity.id,
+        &crate::connectors::enrich::Enriched {
+            platform: hit.platform.clone(),
+            handle: hit.handle.clone(),
+            url: url.to_string(),
+            display_name: hit.display_name.clone(),
+            avatar: hit.avatar.clone(),
+            bio: None,
+            location: None,
+            linked: Vec::new(),
+        },
+    )?;
+    let linked = store
+        .list_entity_relations(&handle.id)
+        .map_err(|e| e.to_string())?
+        .iter()
+        .any(|r| r.src == handle.id && r.dst == out.entity.id && r.rel == REL_HAS_PROFILE);
+    if !linked {
+        store
+            .add_relation(
+                nexus_core::NewRelation::new(case_id, &handle.id, &out.entity.id, REL_HAS_PROFILE)
+                    .with_confidence(conf)
+                    .with_source("name_search")
+                    .with_evidence(json!({"title": format!("{} user “{}”", hit.platform, hit.handle), "url": url})),
+            )
+            .map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}
+
+/// Sweep handles through the hub, two at a time (the hub's own concurrency).
+/// → (counts, swept, skipped-as-already-swept).
+async fn sweep_handles(
+    state: &Arc<AppState>,
+    cfg: &crate::config::ConnectorCfg,
+    rec: &Arc<TaskRec>,
+    handles: &[nexus_core::Entity],
+    rescan: bool,
+) -> (crate::connectors::IngestCounts, usize, usize) {
+    let mut total = crate::connectors::IngestCounts::default();
+    let pending: Vec<&nexus_core::Entity> = handles.iter().filter(|h| rescan || !already_swept(&state.store, h)).collect();
+    let skipped = handles.len() - pending.len();
+    let mut swept = 0usize;
+    for pair in pending.chunks(2) {
+        let futs = pair.iter().copied().map(|h| {
+            // a handle nobody vouched for is a guess — fast pass (sherlock);
+            // supplied, linked or name-confirmed handles go deep
+            let fast = !vouched(h);
+            crate::connectors::hub::scan_and_ingest(
+                &state.http, cfg, &state.store, &rec.case_id, Some(h), "username", &h.label, false, fast, logf(rec),
+            )
+        });
+        for (h, outcome) in pair.iter().zip(futures::future::join_all(futs).await) {
+            match outcome {
+                Ok((_summary, counts)) => {
+                    // the hub connector already logged this job's result line
+                    total.merge(&counts);
+                    swept += 1;
+                }
+                Err(e) => log_line(rec, "warn", &format!("{}: sweep failed ({e})", h.label)),
+            }
+        }
+    }
+    (total, swept, skipped)
+}
+
+/// A profile showed a personal name → link it to a person.
+///
+/// - the handle's owner has that name → confirm (`name_match`)
+/// - someone in the case has that name → link the handle to them
+/// - the handle has no owner → the name is *pulled*: a new person entity
+/// - the handle has an owner with a different name → flag the conflict
+fn link_name(
+    state: &Arc<AppState>,
+    rec: &Arc<TaskRec>,
+    handle: &nexus_core::Entity,
+    profile: &nexus_core::Entity,
+    e: &crate::connectors::enrich::Enriched,
+) -> Result<(), String> {
+    use crate::connectors::enrich::{looks_like_person, same_person_name};
+    let Some(display) = e.display_name.as_deref().filter(|d| looks_like_person(d)) else {
+        return Ok(());
+    };
+    let store = &state.store;
+    let g = nexus_core::load_graph(store, &rec.case_id).map_err(|x| x.to_string())?;
+    let owners: Vec<nexus_core::Entity> = g
+        .edges
+        .iter()
+        .filter(|r| r.dst == handle.id && r.rel == "uses")
+        .filter_map(|r| g.node(&r.src))
+        .filter(|n| n.etype.as_str() == "person")
+        .cloned()
+        .collect();
+
+    // confirm against an owner
+    if owners.iter().any(|p| same_person_name(&p.label, display)) {
+        if handle.data.get("name_match").and_then(|m| m.as_bool()) != Some(true) {
+            let mut data = handle.data.clone();
+            if let Some(o) = data.as_object_mut() {
+                o.insert("name_match".into(), json!(true));
+                o.insert("name_shown_on".into(), json!(e.platform));
+            }
+            let _ = store.update_entity(&handle.id, nexus_core::EntityPatch {
+                label: None, data: Some(data), pinned: None, confidence: None,
+            });
+            log_line(rec, "info", &format!("{}: {} profile shows “{display}” — the subject's name", handle.label, e.platform));
+        }
+        return Ok(());
+    }
+
+    // someone already in the case
+    let known = store
+        .list_entities(&rec.case_id)
+        .map_err(|x| x.to_string())?
+        .into_iter()
+        .find(|p| p.etype.as_str() == "person" && same_person_name(&p.label, display));
+    if let Some(p) = known {
+        let linked = store
+            .list_entity_relations(&p.id)
+            .map(|rs| rs.iter().any(|r| r.src == p.id && r.dst == handle.id))
+            .unwrap_or(false);
+        if !linked {
+            store
+                .add_relation(
+                    nexus_core::NewRelation::new(&rec.case_id, &p.id, &handle.id, "uses")
+                        .with_confidence(0.7)
+                        .with_source("profile_enrichment")
+                        .with_evidence(json!({"title": format!("{} profile shows “{display}”", e.platform), "url": e.url})),
+                )
+                .map_err(|x| x.to_string())?;
+            log_line(rec, "info", &format!("{}: {} profile shows “{display}” — linked to the person in this case", handle.label, e.platform));
+        }
+        return Ok(());
+    }
+
+    // an owner with a different name → not this person's profile
+    if let Some(owner) = owners.first() {
+        let mut data = profile.data.clone();
+        if let Some(o) = data.as_object_mut() {
+            o.insert("name_conflict".into(), json!(display));
+        }
+        let _ = store.update_entity(&profile.id, nexus_core::EntityPatch {
+            label: None, data: Some(data), pinned: None, confidence: Some(0.4),
+        });
+        log_line(rec, "info", &format!(
+            "{}: {} profile shows “{display}”, not “{}” — not the subject's name", handle.label, e.platform, owner.label
+        ));
+        return Ok(());
+    }
+
+    // no owner: the name is pulled from the profile
+    let out = store
+        .add_entity(
+            &rec.case_id,
+            nexus_core::NewEntity::new(nexus_core::EType::Person, display)
+                .with_confidence(0.7)
+                .with_data(json!({"source": "profile_enrichment", "pulled_from": e.url, "avatar": e.avatar})),
+        )
+        .map_err(|x| x.to_string())?;
+    let _ = store.render_doc(&out.entity.id);
+    store
+        .add_relation(
+            nexus_core::NewRelation::new(&rec.case_id, &out.entity.id, &handle.id, "uses")
+                .with_confidence(0.7)
+                .with_source("profile_enrichment")
+                .with_evidence(json!({"title": format!("{} profile shows “{display}”", e.platform), "url": e.url})),
+        )
+        .map_err(|x| x.to_string())?;
+    let _ = store.add_timeline(
+        nexus_core::NewEvent::new(&rec.case_id, "identity", format!("name pulled from {}: “{display}” → {}", e.platform, handle.label))
+            .with_entity(out.entity.id.clone())
+            .with_detail(json!({"handle": handle.label, "platform": e.platform, "url": e.url}))
+            .with_source("profile_enrichment"),
+    );
+    log_line(rec, "info", &format!("name pulled from {} profile: “{display}” — new person linked to {}", e.platform, handle.label));
+    Ok(())
+}
+
+/// Accounts a profile vouches for (Keybase proofs, GitHub → X) become handles
+/// of the same person, already carrying their profile.
+fn link_linked(
+    state: &Arc<AppState>,
+    rec: &Arc<TaskRec>,
+    handle: &nexus_core::Entity,
+    e: &crate::connectors::enrich::Enriched,
+) -> Result<usize, String> {
+    let store = &state.store;
+    let g = nexus_core::load_graph(store, &rec.case_id).map_err(|x| x.to_string())?;
+    let owners: Vec<nexus_core::Entity> = g
+        .edges
+        .iter()
+        .filter(|r| r.dst == handle.id && r.rel == "uses")
+        .filter_map(|r| g.node(&r.src))
+        .filter(|n| n.etype.as_str() == "person")
+        .cloned()
+        .collect();
+    let mut made = 0;
+    for (platform, other) in &e.linked {
+        let Some(url) = crate::connectors::namesearch::profile_url(platform, other) else { continue };
+        for owner in &owners {
+            let h = ensure_handle(state, &rec.case_id, owner, other, "linked", json!({"linked_via": e.url}))?;
+            let label = format!("{other} @ {platform}");
+            let out = store
+                .add_entity(
+                    &rec.case_id,
+                    nexus_core::NewEntity::new(nexus_core::EType::SocialProfile, &label)
+                        .with_confidence(0.85)
+                        .with_data(json!({"platform": platform, "url": url, "username": other, "source": "linked", "linked_via": e.url})),
+                )
+                .map_err(|x| x.to_string())?;
+            let linked = store
+                .list_entity_relations(&h.id)
+                .map(|rs| rs.iter().any(|r| r.src == h.id && r.dst == out.entity.id))
+                .unwrap_or(false);
+            if !linked {
+                store
+                    .add_relation(
+                        nexus_core::NewRelation::new(&rec.case_id, &h.id, &out.entity.id, crate::connectors::hub::REL_HAS_PROFILE)
+                            .with_confidence(0.85)
+                            .with_source("profile_link")
+                            .with_evidence(json!({"title": format!("{} links {}", e.platform, platform), "url": e.url})),
+                    )
+                    .map_err(|x| x.to_string())?;
+            }
+            made += 1;
+        }
+    }
+    Ok(made)
+}
+
+/// Enrich the best profiles of each handle and link what they reveal.
+async fn enrich_and_link(state: &Arc<AppState>, rec: &Arc<TaskRec>, handles: &[nexus_core::Entity]) -> usize {
+    use crate::connectors::enrich;
+    let store = &state.store;
+    let mut enriched = 0usize;
+    let mut limit_noted = false;
+    for h in handles {
+        let Ok(g) = nexus_core::load_graph(store, &rec.case_id) else { continue };
+        let mut profiles = crate::connectors::identity::profiles_of(&g, &h.id);
+        profiles.sort_by(|a, b| b.confidence.partial_cmp(&a.confidence).unwrap_or(std::cmp::Ordering::Equal));
+        let mut budget = 3usize;
+        for p in profiles {
+            let platform = p.data.get("platform").or_else(|| p.data.get("host")).and_then(|x| x.as_str()).unwrap_or("");
+            if budget == 0 || p.data.get("enriched").is_some() || !enrich::supports(platform) {
+                continue;
+            }
+            budget -= 1;
+            match enrich::profile(&state.http, platform, &h.label).await {
+                Ok(e) => {
+                    if let Err(err) = enrich::attach(store, &p.id, &e) {
+                        log_line(rec, "warn", &format!("enrich {}: {err}", h.label));
+                        continue;
+                    }
+                    enriched += 1;
+                    let shown = e.display_name.as_deref().unwrap_or("no display name");
+                    log_line(rec, "info", &format!("{} @ {}: {shown}{}", h.label, platform, if e.avatar.is_some() { " · avatar" } else { "" }));
+                    if e.display_name.is_some() {
+                        let _ = store.add_evidence(
+                            nexus_core::NewEvidence::new(&rec.case_id, &p.id, "tool_result")
+                                .with_title(format!("{platform}: profile name “{shown}”"))
+                                .with_url(&e.url)
+                                .with_snippet(e.bio.clone().unwrap_or_default())
+                                .with_raw(json!({"platform": platform, "display_name": shown, "location": e.location, "avatar": e.avatar}))
+                                .with_confidence(0.9),
+                        );
+                    }
+                    let _ = link_name(state, rec, h, &p, &e);
+                    let _ = link_linked(state, rec, h, &e);
+                }
+                Err(err) => {
+                    // a platform's quota runs out once per task — say it once
+                    if err.contains("rate limit reached") {
+                        if limit_noted {
+                            continue;
+                        }
+                        limit_noted = true;
+                    }
+                    log_line(rec, "info", &format!("enrich {platform}/{}: {err}", h.label));
+                }
+            }
+        }
+    }
+    enriched
+}
+
+/// Score every handle of the person, write it back, flag collision profiles.
+fn correlate(state: &Arc<AppState>, rec: &Arc<TaskRec>, person: &nexus_core::Entity) -> Option<crate::connectors::identity::Scored> {
+    use crate::connectors::identity;
+    let store = &state.store;
+    let g = nexus_core::load_graph(store, &rec.case_id).ok()?;
+    let handles = identity::handles_of(&g, &person.id);
+    if handles.is_empty() {
+        log_line(rec, "info", "correlate: no handles linked to this person yet");
+        return None;
+    }
+    let scored = identity::score(&g, person, None, &[], &[], &handles);
+    identity::apply(store, &person.id, &scored);
+    // red-ring the profiles that lit up for most candidates too (UI: noisy)
+    for s in &scored {
+        let collision = s.signals.iter().any(|x| x.get("weight").and_then(|w| w.as_i64()) == Some(-25));
+        if !collision {
+            continue;
+        }
+        let hits = identity::profiles_of(&g, &s.entity_id);
+        let hot: Vec<String> = hits
+            .iter()
+            .filter_map(|p| p.data.get("platform").and_then(|x| x.as_str()).map(String::from))
+            .filter(|p| {
+                let n = handles.iter().filter(|c| identity::profiles_of(&g, &c.id).iter().any(|x| x.data.get("platform").and_then(|z| z.as_str()) == Some(p.as_str()))).count();
+                let derived = handles.iter().filter(|c| identity::origin_of(c) == "derived").count();
+                derived >= 3 && n * 5 >= derived * 3
+            })
+            .collect();
+        for p in hits.iter().filter(|p| p.data.get("platform").and_then(|x| x.as_str()).is_some_and(|x| hot.iter().any(|h| h == x))) {
+            let mut data = p.data.clone();
+            if let Some(o) = data.as_object_mut() {
+                o.insert("noisy".into(), json!(true));
+                o.insert("noise_note".into(), json!("same platform lights up for most candidate handles — likely different people"));
+            }
+            let _ = store.update_entity(&p.id, nexus_core::EntityPatch {
+                label: None, data: Some(data), pinned: None, confidence: Some(0.4),
+            });
+        }
+    }
+    let top = scored.first().cloned();
+    if let Some(t) = &top {
+        let likely = scored.iter().filter(|s| s.score >= 70).count();
+        log_line(
+            rec, "info",
+            &format!("identity: top candidate “{}” — {}/100 ({}) · {likely} likely", t.label, t.score, t.verdict),
+        );
+        // a guessed handle that identity now vouches for only got the fast pass
+        for s in scored.iter().filter(|s| s.score >= 70).take(5) {
+            let derived = handles.iter().any(|h| h.id == s.entity_id && identity::origin_of(h) == "derived");
+            if derived {
+                log_line(
+                    rec, "info",
+                    &format!("“{}” looks like the subject ({}), but was swept fast — ▶ hub scan on it for the full site list", s.label, s.score),
+                );
+            }
+        }
+    }
+    let _ = store.add_timeline(
+        nexus_core::NewEvent::new(&rec.case_id, "identity", format!("identity scoring for {}", person.label))
+            .with_entity(person.id.clone())
+            .with_detail(json!({
+                "ranked": scored.iter().take(10).map(|s| json!({"handle": s.label, "score": s.score, "verdict": s.verdict})).collect::<Vec<_>>(),
+            }))
+            .with_source("identity"),
+    );
+    top
+}
+
+/// "Different points" — one pivot note per person: the name dorks, plus for
+/// every plausible handle its profiles, exact-URL searches and avatar lookups.
+fn write_pivots(state: &Arc<AppState>, rec: &Arc<TaskRec>, person: &nexus_core::Entity, scored: &[crate::connectors::identity::Scored]) -> usize {
+    let store = &state.store;
+    let Ok(g) = nexus_core::load_graph(store, &rec.case_id) else { return 0 };
+    let google = |q: String| format!("https://www.google.com/search?q={}", crate::connectors::person::urlencode(&q));
+    let mut pivots: Vec<(String, String)> = crate::connectors::person::name_dorks(&person.label);
+    for s in scored.iter().take(6) {
+        let Some(h) = g.node(&s.entity_id) else { continue };
+        pivots.push((format!("handle “{}” — anywhere", h.label), google(format!("\"{}\"", h.label))));
+        for p in crate::connectors::identity::profiles_of(&g, &h.id).into_iter().take(4) {
+            let Some(url) = p.data.get("url").and_then(|u| u.as_str()) else { continue };
+            pivots.push((format!("{} — exact profile URL", p.label), google(url.to_string())));
+            if let Some(a) = p.data.get("avatar").and_then(|u| u.as_str()) {
+                pivots.push((format!("{} — reverse-image the avatar", p.label), format!("https://lens.google.com/uploadbyurl?url={a}")));
+            }
+        }
+    }
+    pivots.truncate(40);
+    let label = format!("Pivots — {}", person.label);
+    let (note_id, created) = match store.find_entity(&rec.case_id, "note", &label).ok().flatten() {
+        Some(e) => (e.id, false),
+        None => match store.add_entity(
+            &rec.case_id,
+            nexus_core::NewEntity::new(nexus_core::EType::Note, &label)
+                .with_confidence(1.0)
+                .with_data(json!({"pivots": json!(pivots), "of": person.label, "etype": "person"})),
+        ) {
+            Ok(o) => (o.entity.id, true),
+            Err(_) => return 0,
+        },
+    };
+    if !created {
+        if let Ok(Some(note)) = store.get_entity(&note_id) {
+            let mut data = note.data.clone();
+            if let Some(o) = data.as_object_mut() {
+                o.insert("pivots".into(), json!(pivots));
+            }
+            let _ = store.update_entity(&note_id, nexus_core::EntityPatch {
+                label: None, data: Some(data), pinned: None, confidence: None,
+            });
+        }
+    }
+    let linked = store
+        .list_entity_relations(&person.id)
+        .map(|rs| rs.iter().any(|r| r.src == person.id && r.dst == note_id))
+        .unwrap_or(false);
+    if !linked {
+        let _ = store.add_relation(
+            nexus_core::NewRelation::new(&rec.case_id, &person.id, &note_id, "related_to")
+                .with_confidence(1.0)
+                .with_source("pivots"),
+        );
+    }
+    let n = pivots.len();
+    log_line(rec, "info", &format!("pivots: {n} search launchers recorded on “{label}”"));
+    n
+}
+
+// ─────────────────────────────────────────────────────── person sweep ─────
+
+/// Lighter task: derive pattern handles from the name, sweep, correlate.
+/// (The full pathway, with name discovery and anchors, is `investigate`.)
+async fn run_person_sweep(
+    state: &Arc<AppState>,
+    cfg: &crate::config::ConnectorCfg,
+    rec: &Arc<TaskRec>,
+    target: Option<&nexus_core::Entity>,
+) -> Result<(String, crate::connectors::IngestCounts), String> {
+    let person = target.ok_or("person_sweep: target person entity required")?;
+    if person.etype.as_str() != "person" {
+        return Err(format!("person_sweep: target must be a person (got {})", person.etype));
+    }
+    let name = param_str(rec, "name").unwrap_or_else(|| person.label.clone());
+    let candidates = crate::connectors::person::handle_candidates(&name);
+    if candidates.is_empty() {
+        return Err("person_sweep: need at least a first and last name to derive handle candidates".into());
+    }
+    log_line(rec, "info", &format!("person sweep for “{name}” — candidates: {}", candidates.join(", ")));
+    let mut handles = Vec::new();
+    for cand in &candidates {
+        handles.push(ensure_handle(state, &rec.case_id, person, cand, "derived", json!({}))?);
+    }
+    let rescan = rec.params.get("rescan").and_then(|v| v.as_bool()).unwrap_or(false);
+    let (total, swept, skipped) = sweep_handles(state, cfg, rec, &handles, rescan).await;
+    if skipped > 0 {
+        log_line(rec, "info", &format!("{skipped} candidate(s) already swept — pass rescan:true to run them again"));
+    }
+    let dorks = crate::connectors::person::name_dorks(&name).len();
+    let _ = state.store.add_timeline(
+        nexus_core::NewEvent::new(&rec.case_id, "sweep", format!("person sweep: {name}"))
+            .with_entity(person.id.clone())
+            .with_detail(json!({"candidates": candidates, "swept": swept}))
+            .with_source("person_sweep"),
+    );
+    let scored = correlate(state, rec, person).map(|t| vec![t]).unwrap_or_default();
+    write_pivots(state, rec, person, &scored);
+    Ok((
+        format!(
+            "swept {swept}/{} candidates · {} profiles, {} filtered · +{dorks} name dorks",
+            candidates.len(), total.entities, total.filtered
+        ),
+        total,
+    ))
+}
+
+// ─────────────────────────────────────────────────────── investigate ─────
+
+/// The full ordered pathway for one person (see the step list above).
+async fn run_investigate(
+    state: &Arc<AppState>,
+    cfg: &crate::config::ConnectorCfg,
+    rec: &Arc<TaskRec>,
+    target: Option<&nexus_core::Entity>,
+) -> Result<(String, crate::connectors::IngestCounts), String> {
+    let person = target.ok_or("investigate: target person entity required")?;
+    if person.etype.as_str() != "person" {
+        return Err(format!("investigate: target must be a person (got {})", person.etype));
+    }
+    let name = param_str(rec, "name").unwrap_or_else(|| person.label.clone());
+    let rescan = rec.params.get("rescan").and_then(|v| v.as_bool()).unwrap_or(false);
+    let skip_names = rec.params.get("skip_names").and_then(|v| v.as_bool()).unwrap_or(false);
+    let mut total = crate::connectors::IngestCounts::default();
+
+    // 1/6 anchors — the subject's own identifiers
+    log_line(rec, "info", "1/6 anchors — emails and phones already linked to the subject");
+    let g = nexus_core::load_graph(&state.store, &rec.case_id).map_err(|e| e.to_string())?;
+    let emails = crate::connectors::identity::emails_of(&g, &person.id);
+    let phones: Vec<nexus_core::Entity> = g
+        .edges
+        .iter()
+        .filter(|e| e.src == person.id)
+        .filter_map(|e| g.node(&e.dst))
+        .filter(|n| n.etype.as_str() == "phone")
+        .cloned()
+        .collect();
+    for email in &emails {
+        let anchor = email_anchor(state, cfg, rec, Some(person), email).await;
+        log_line(rec, "info", &format!(
+            "email {}: {} registrations · {} gravatar-linked account(s)",
+            email.label, anchor.registrations.len(), anchor.gravatar_accounts.len()
+        ));
+        total.evidence += anchor.evidence;
+    }
+    for phone in &phones {
+        match crate::connectors::hub::scan_and_ingest(
+            &state.http, cfg, &state.store, &rec.case_id, Some(phone), "phone", &phone.label, false, false, logf(rec),
+        )
+        .await
+        {
+            Ok((s, c)) => {
+                total.merge(&c);
+                log_line(rec, "info", &format!("phone {}: {s}", phone.label));
+            }
+            Err(e) => log_line(rec, "warn", &format!("phone {}: {e}", phone.label)),
+        }
+    }
+    if emails.is_empty() && phones.is_empty() {
+        log_line(rec, "info", "no email or phone linked — add one in intake for the strongest identity anchors");
+    }
+
+    // 2/6 names — handles discovered by searching the name
+    let mut discovered: Vec<nexus_core::Entity> = Vec::new();
+    if !skip_names {
+        log_line(rec, "info", "2/6 name discovery — who publishes this name (GitHub full-name search + web)");
+        let (hits, notes) = crate::connectors::namesearch::search(&state.http, &name).await;
+        for note in notes {
+            log_line(rec, "info", &format!("  {note}"));
+        }
+        for hit in &hits {
+            let matched = hit.display_name.as_deref().is_some_and(|d| {
+                crate::connectors::enrich::looks_like_person(d) && crate::connectors::enrich::same_person_name(d, &name)
+            });
+            match ensure_handle(
+                state, &rec.case_id, person, &hit.handle, "name_search",
+                json!({"name_match": matched, "found_display_name": hit.display_name, "found_platform": hit.platform}),
+            ) {
+                Ok(h) => {
+                    let url = crate::connectors::namesearch::profile_url(&hit.platform, &hit.handle).unwrap_or_default();
+                    let shown = hit.display_name.as_deref().unwrap_or("—");
+                    // the hit is itself a profile — draw it now, before any sweep
+                    if !url.is_empty() {
+                        if let Err(e) = name_hit_profile(state, &rec.case_id, &h, hit, &url, matched) {
+                            log_line(rec, "warn", &format!("  {}: profile node: {e}", hit.handle));
+                        }
+                    }
+                    let _ = state.store.add_evidence(
+                        nexus_core::NewEvidence::new(&rec.case_id, &h.id, "tool_result")
+                            .with_title(format!("name search: {} user “{}” ({shown})", hit.platform, hit.handle))
+                            .with_url(&url)
+                            .with_snippet(if matched { String::from("display name matches the subject") } else { String::from("display name unconfirmed") })
+                            .with_raw(json!({"source": hit.source, "platform": hit.platform, "display_name": hit.display_name}))
+                            .with_confidence(if matched { 0.8 } else { 0.4 }),
+                    );
+                    if matched {
+                        log_line(rec, "info", &format!("  “{}” on {} publishes the name “{shown}”", hit.handle, hit.platform));
+                    }
+                    discovered.push(h);
+                }
+                Err(e) => log_line(rec, "warn", &format!("  {}: {e}", hit.handle)),
+            }
+        }
+        log_line(rec, "info", &format!("  {} handle(s) discovered by name", discovered.len()));
+    } else {
+        log_line(rec, "info", "2/6 name discovery — skipped");
+    }
+
+    // 3/6 handles — pattern candidates from the name
+    let derived = crate::connectors::person::handle_candidates(&name);
+    let mut derived_ents = Vec::new();
+    for cand in &derived {
+        derived_ents.push(ensure_handle(state, &rec.case_id, person, cand, "derived", json!({}))?);
+    }
+    log_line(rec, "info", &format!("3/6 handles — pattern candidates: {}", derived.join(", ")));
+
+    // 4/6 sweep — every handle of the person not swept yet (2 at a time)
+    log_line(rec, "info", "4/6 sweep — each handle through the hub (ranked hits, soft-404s filtered)");
+    let g = nexus_core::load_graph(&state.store, &rec.case_id).map_err(|e| e.to_string())?;
+    let handles = crate::connectors::identity::handles_of(&g, &person.id);
+    let (counts, swept, skipped) = sweep_handles(state, cfg, rec, &handles, rescan).await;
+    total.merge(&counts);
+    if skipped > 0 {
+        log_line(rec, "info", &format!("{skipped} handle(s) already swept — pass rescan:true to run them again"));
+    }
+
+    // 5/6 enrich — pull names/avatars, link them
+    log_line(rec, "info", "5/6 enrich — pulling the names behind the best profiles");
+    let enriched = enrich_and_link(state, rec, &handles).await;
+
+    // 6/6 correlate + pivots
+    log_line(rec, "info", "6/6 correlate — scoring which handles are really the subject");
+    let g = nexus_core::load_graph(&state.store, &rec.case_id).map_err(|e| e.to_string())?;
+    let handles = crate::connectors::identity::handles_of(&g, &person.id);
+    let scored = crate::connectors::identity::score(&g, person, None, &[], &[], &handles);
+    crate::connectors::identity::apply(&state.store, &person.id, &scored);
+    let likely = scored.iter().filter(|s| s.score >= 70).count();
+    let possible = scored.iter().filter(|s| (40..70).contains(&s.score)).count();
+    if let Some(top) = scored.first() {
+        log_line(rec, "info", &format!("  strongest: “{}” {}/100 ({})", top.label, top.score, top.verdict));
+    }
+    let _ = state.store.add_timeline(
+        nexus_core::NewEvent::new(&rec.case_id, "identity", format!("investigated {}", person.label))
+            .with_entity(person.id.clone())
+            .with_detail(json!({
+                "swept": swept, "discovered": discovered.len(), "enriched": enriched,
+                "likely": likely, "possible": possible,
+                "ranked": scored.iter().take(10).map(|s| json!({"handle": s.label, "score": s.score, "verdict": s.verdict})).collect::<Vec<_>>(),
+            }))
+            .with_source("investigate"),
+    );
+    let pivots = write_pivots(state, rec, person, &scored);
+
+    Ok((
+        format!(
+            "{}: swept {swept} handle(s) · {} discovered by name · {} profiles ({} filtered) · {enriched} enriched · {likely} likely / {possible} possible · {pivots} pivots",
+            person.label, discovered.len(), total.entities, total.filtered
+        ),
+        total,
+    ))
+}
+
+// ───────────────────────────────────────────────────── link names ─────
+
+/// Handle-first pathway (the hub hands over a username): sweep the handle if
+/// it is new, pull the names behind its best profiles, then run the full
+/// investigation for every person it got linked to.
+async fn run_link_names(
+    state: &Arc<AppState>,
+    cfg: &crate::config::ConnectorCfg,
+    rec: &Arc<TaskRec>,
+    target: Option<&nexus_core::Entity>,
+) -> Result<(String, crate::connectors::IngestCounts), String> {
+    let handle = target.ok_or("link_names: target username entity required")?;
+    if !matches!(handle.etype.as_str(), "username" | "alias") {
+        return Err(format!("link_names: target must be a username (got {})", handle.etype));
+    }
+    let only = [handle.clone()];
+    let (mut total, swept, _) = sweep_handles(state, cfg, rec, &only, false).await;
+    if swept > 0 {
+        log_line(rec, "info", &format!("swept {} — pulling the names behind its profiles", handle.label));
+    }
+    let enriched = enrich_and_link(state, rec, &only).await;
+    let g = nexus_core::load_graph(&state.store, &rec.case_id).map_err(|e| e.to_string())?;
+    let owners: Vec<nexus_core::Entity> = g
+        .edges
+        .iter()
+        .filter(|e| e.dst == handle.id && e.rel == "uses")
+        .filter_map(|e| g.node(&e.src))
+        .filter(|n| n.etype.as_str() == "person")
+        .cloned()
+        .collect();
+    let mut notes = vec![format!("{} profile(s) enriched", enriched)];
+    if owners.is_empty() {
+        notes.push("no name could be pulled from this handle's profiles".to_string());
+    }
+    for owner in &owners {
+        log_line(rec, "info", &format!("“{}” is linked to {} — investigating that person", handle.label, owner.label));
+        match run_investigate(state, cfg, rec, Some(owner)).await {
+            Ok((summary, counts)) => {
+                total.merge(&counts);
+                notes.push(summary);
+            }
+            Err(e) => log_line(rec, "warn", &format!("investigate {}: {e}", owner.label)),
+        }
+    }
+    Ok((notes.join(" · "), total))
+}
+
+// ─────────────────────────────────────────────────── email waterfall ─────
+
+/// Anchors one email: holehe registrations (via the hub), gravatar profile +
+/// linked accounts (which become `linked` handles), HIBP breaches.
+/// → (registration platforms, gravatar-linked platforms)
+#[derive(Default)]
+struct AnchorOut {
+    registrations: Vec<String>,
+    gravatar_accounts: Vec<String>,
+    evidence: usize,
+}
+
+async fn email_anchor(
+    state: &Arc<AppState>,
+    cfg: &crate::config::ConnectorCfg,
+    rec: &Arc<TaskRec>,
+    person: Option<&nexus_core::Entity>,
+    email: &nexus_core::Entity,
+) -> AnchorOut {
+    use crate::connectors::hub::REL_HAS_PROFILE;
+    let store = &state.store;
+    let addr = email.label.clone();
+
+    // 1. holehe registrations via the hub
+    if !cfg.hub_url.is_empty() {
+        match crate::connectors::hub::scan_and_ingest(
+            &state.http, cfg, store, &rec.case_id, Some(email), "email", &addr, false, false, logf(rec),
+        )
+        .await
+        {
+            Ok((s, _c)) => log_line(rec, "info", &format!("email {addr}: {s}")),
+            Err(e) => log_line(rec, "warn", &format!("email {addr}: {e}")),
+        }
+    }
+    let registrations: Vec<String> = store
+        .get_entity(&email.id)
+        .ok()
+        .flatten()
+        .and_then(|e| e.data.get("registrations").and_then(|r| r.as_array()).cloned())
+        .map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect())
+        .unwrap_or_default();
+
+    // 2. gravatar: identity signals + accounts the owner publicly linked
+    let mut gravatar_accounts: Vec<String> = Vec::new();
+    match crate::connectors::gravatar::profile(&state.http, &addr).await {
+        Ok(gv) if gv.get("found").and_then(|f| f.as_bool()).unwrap_or(false) => {
+            let avatar = gv.get("avatar_url").and_then(|a| a.as_str()).unwrap_or("");
+            let display = gv.get("display_name").and_then(|d| d.as_str()).unwrap_or("");
+            let mut data = email.data.clone();
+            if let Some(obj) = data.as_object_mut() {
+                obj.insert("avatar_url".into(), json!(avatar));
+                if !display.is_empty() {
+                    obj.insert("display_name".into(), json!(display));
+                }
+                obj.insert("gravatar_profile".into(), json!(true));
+            }
+            let _ = store.update_entity(&email.id, nexus_core::EntityPatch {
+                label: None, data: Some(data), pinned: None, confidence: None,
+            });
+            if let Some(accounts) = gv.get("accounts").and_then(|a| a.as_array()) {
+                for acc in accounts {
+                    let url = acc.get("url").and_then(|u| u.as_str()).unwrap_or("");
+                    let username = acc.get("username").and_then(|u| u.as_str()).unwrap_or("");
+                    if url.is_empty() || username.is_empty() {
+                        continue;
+                    }
+                    let host = crate::connectors::hub::host_of(url);
+                    gravatar_accounts.push(host.clone());
+                    // profile entity + a `linked` handle for it, so the sweep covers it
+                    let label = format!("{username} @ {host}");
+                    let profile = store
+                        .add_entity(
+                            &rec.case_id,
+                            nexus_core::NewEntity::new(nexus_core::EType::SocialProfile, &label)
+                                .with_confidence(0.85)
+                                .with_data(json!({"url": url, "platform": host, "username": username, "source": "gravatar"})),
+                        )
+                        .ok()
+                        .map(|o| o.entity);
+                    let linked_handle = person.and_then(|p| ensure_handle(state, &rec.case_id, p, username, "linked", json!({"linked_via": format!("gravatar:{addr}")})).ok());
+                    if let (Some(profile), Some(h)) = (&profile, &linked_handle) {
+                        let linked = store
+                            .list_entity_relations(&h.id)
+                            .map(|rs| rs.iter().any(|r| r.src == h.id && r.dst == profile.id))
+                            .unwrap_or(false);
+                        if !linked {
+                            let _ = store.add_relation(
+                                nexus_core::NewRelation::new(&rec.case_id, &h.id, &profile.id, REL_HAS_PROFILE)
+                                    .with_confidence(0.85)
+                                    .with_source("gravatar")
+                                    .with_evidence(json!({"title": "gravatar linked account", "url": url})),
+                            );
+                        }
+                    }
+                }
+                log_line(rec, "info", &format!("gravatar: profile found — {} linked account(s), display name “{display}”", accounts.len()));
+            }
+        }
+        Ok(_) => log_line(rec, "info", "gravatar: no public profile"),
+        Err(e) => log_line(rec, "info", &format!("gravatar: {e}")),
+    }
+
+    // 3. HIBP breaches (operator key)
+    if crate::connectors::breaches::key_present(cfg) {
+        match crate::connectors::breaches::email_breaches(&state.http, cfg, &addr).await {
+            Ok(b) => {
+                let count = b.get("count").and_then(|c| c.as_i64()).unwrap_or(0);
+                let _ = store.add_evidence(
+                    nexus_core::NewEvidence::new(&rec.case_id, &email.id, "tool_result")
+                        .with_title(format!("HIBP: {count} breaches"))
+                        .with_raw(b.clone())
+                        .with_confidence(0.95),
+                );
+                log_line(rec, "info", &format!("breaches: {count} on record"));
+            }
+            Err(e) => log_line(rec, "warn", &format!("breaches: {e}")),
+        }
+    }
+    let evidence = registrations.len()
+        + gravatar_accounts.len()
+        + usize::from(crate::connectors::breaches::key_present(cfg));
+    AnchorOut { registrations, gravatar_accounts, evidence }
+}
+
+async fn run_email_waterfall(
+    state: &Arc<AppState>,
+    cfg: &crate::config::ConnectorCfg,
+    rec: &Arc<TaskRec>,
+    target: Option<&nexus_core::Entity>,
+) -> Result<(String, crate::connectors::IngestCounts), String> {
+    let email = target.ok_or("email_waterfall: target email entity required")?;
+    if email.etype.as_str() != "email" {
+        return Err(format!("email_waterfall: target must be an email (got {})", email.etype));
+    }
+    log_line(rec, "info", &format!("email waterfall for {} — 4 systems", email.label));
+    let mut total = crate::connectors::IngestCounts::default();
+
+    // 1–3. registrations, gravatar, breaches
+    log_line(rec, "info", "1/4 holehe + 2/4 gravatar + 3/4 breaches");
+    let g = nexus_core::load_graph(&state.store, &rec.case_id).map_err(|e| e.to_string())?;
+    let person = g
+        .edges
+        .iter()
+        .find(|e| e.dst == email.id || e.src == email.id)
+        .and_then(|e| g.node(if e.dst == email.id { &e.src } else { &e.dst }))
+        .filter(|n| n.etype.as_str() == "person")
+        .cloned();
+    let anchor = email_anchor(state, cfg, rec, person.as_ref(), email).await;
+    let (registrations, gravatar_accounts) = (anchor.registrations, anchor.gravatar_accounts);
+    total.evidence += anchor.evidence;
+    log_line(rec, "info", &format!("1/4 holehe: {} registrations", registrations.len()));
+
+    // 4. flowsint social pivots (email_to_gravatar / email_to_domains …)
+    if cfg.flowsint_url.is_some() {
+        log_line(rec, "info", "4/4 flowsint: email enrichers");
+        let case_name = state
+            .store
+            .get_case(&rec.case_id)
+            .ok()
+            .flatten()
+            .map(|c| c.name)
+            .unwrap_or_default();
+        for enr in ["email_to_gravatar", "email_to_domains", "email_to_intelligence"] {
+            match crate::connectors::flowsint::run_enricher(
+                &state.http, cfg, &state.store, &rec.case_id, &case_name,
+                Some(email), "email", &email.label, enr, logf(rec),
+            )
+            .await
+            {
+                Ok((s, c)) => {
+                    total.merge(&c);
+                    log_line(rec, "info", &format!("4/4 flowsint {enr}: {s}"));
+                }
+                Err(e) => log_line(rec, "warn", &format!("4/4 flowsint {enr}: {e}")),
+            }
+        }
+    } else {
+        log_line(rec, "info", "4/4 flowsint: not configured — skipped");
+    }
+
+    // persona: rescore the person's handles against these signals
+    if let Some(p) = person.as_ref() {
+        let _ = score_candidates_for_email(state, rec, p, &registrations, &gravatar_accounts);
+    }
+    let hibp = if crate::connectors::breaches::key_present(cfg) { "checked" } else { "skipped (no key)" };
+    Ok((
+        format!(
+            "waterfall done: {} registrations, gravatar {} linked, breaches {hibp}",
+            registrations.len(),
+            gravatar_accounts.len()
+        ),
+        total,
+    ))
+}
+
+/// Rescore a person's handles with explicit anchor signals.
+fn score_candidates_for_email(
+    state: &Arc<AppState>,
+    rec: &Arc<TaskRec>,
+    person: &nexus_core::Entity,
+    registrations: &[String],
+    gravatar_accounts: &[String],
+) -> Result<(), String> {
+    let g = nexus_core::load_graph(&state.store, &rec.case_id).map_err(|e| e.to_string())?;
+    let candidates = crate::connectors::identity::handles_of(&g, &person.id);
+    if candidates.is_empty() {
+        return Ok(());
+    }
+    let scored = crate::connectors::identity::score(&g, person, None, registrations, gravatar_accounts, &candidates);
+    crate::connectors::identity::apply(&state.store, &person.id, &scored);
+    if let Some(t) = scored.first() {
+        log_line(rec, "info", &format!("identity scoring: top candidate “{}” — {}/100 ({})", t.label, t.score, t.verdict));
+    }
+    Ok(())
 }
 
 fn param_str(rec: &TaskRec, key: &str) -> Option<String> {
@@ -222,9 +1273,8 @@ async fn run_hub_scan(
     let logf = |m: &str| log_line(rec, "info", m);
     let jev_gate = rec.params.get("jev_gate").and_then(|v| v.as_bool()).unwrap_or(false);
     crate::connectors::hub::scan_and_ingest(
-        &state.http, cfg, &state.store, &rec.case_id, target, &kind, &value, jev_gate, logf,
-    )
-    .await
+        &state.http, cfg, &state.store, &rec.case_id, target, &kind, &value, jev_gate, false, logf,
+    ).await
 }
 
 async fn run_flowsint(
@@ -401,14 +1451,27 @@ pub async fn triage_case(state: &Arc<AppState>, case_id: &str) -> Result<(String
         .collect();
     let outcome = crate::connectors::laya::triage(&state.http, &cfg, &g, &entities).await;
     let _ = Store::list_cases(&state.store); // keep store warm (cheap)
-    crate::connectors::laya::log_decision(
-        cfg.laya_log.as_deref(),
-        &json!({
-            "case_id": case_id,
-            "engine": outcome.engine,
-            "top": outcome.ranked.first().map(|r| json!({"entity_id": r.entity_id, "score": r.score})),
-            "n": outcome.ranked.len(),
-        }),
-    );
+    // per-entity rows = laya training data (state kept for dataset export)
+    for r in outcome.ranked.iter().take(25) {
+        let entity = g
+            .nodes
+            .iter()
+            .find(|n| n.id == r.entity_id)
+            .map(|n| (n.etype.as_str().to_string(), n.label.clone(), n.confidence));
+        crate::connectors::laya::log_decision(
+            cfg.laya_log.as_deref(),
+            &json!({
+                "case_id": case_id,
+                "engine": outcome.engine,
+                "entity_id": r.entity_id,
+                "state": entity.as_ref().map(|(t, l, _)| format!("{t} {l}")).unwrap_or_default(),
+                "etype": entity.as_ref().map(|(t, _, _)| t.clone()),
+                "label": entity.as_ref().map(|(_, l, _)| l.clone()),
+                "confidence": entity.as_ref().map(|(_, _, c)| c),
+                "score": r.score,
+                "verdict": r.verdict,
+            }),
+        );
+    }
     Ok((outcome.engine.to_string(), outcome.ranked))
 }

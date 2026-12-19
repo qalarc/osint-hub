@@ -53,12 +53,97 @@ best-effort, and how to configure each.
   usernames) → candidate entities linked `derived_from`.
 - **Local ollama mode** (`OPENPLANTER_PROVIDER=ollama`): also passes
   `--model` + `--reasoning-effort none`. Defaults to the **abliterated
-  4.7 flash** (`hf.co/mradermacher/Huihui-GLM-4.7-Flash-abliterated-GGUF:Q4_K_M`,
-  override `OPENPLANTER_OLLAMA_MODEL`). Hard-won model notes: OpenPlanter
+  4.7 flash** under the native alias `glm-4.7-flash-abl:base`
+  (`ollama cp` from the hf.co GGUF — hf.co/ names make OpenPlanter's
+  resolver route to the wrong provider; override
+  `OPENPLANTER_OLLAMA_MODEL`). Hard-won model notes: OpenPlanter
   needs **native OpenAI tool_calls** — ollama 400s for non-tools models
   ("does not support tools"/"does not support thinking"); thinking models
   (glm-4.7-flash stock, qwen3.8, ornith) stall its parser with empty
   responses; use a tools-capable model with reasoning disabled.
+  **CPU reality check (verified):** the agent loop completes its 20-min cap
+  without finishing even with a 3B model on this GPU-less box — production
+  research runs want a GPU or a remote provider key
+  (`openplanter-agent --configure-keys`). The bridge itself (spawn, args,
+  provider/model, log streaming, timeout kill, artifact ingest) is proven.
+
+## Usage analytics & delivery (operator-private, 2026-09-23)
+
+- Tracked: case_create, entity_add (etype + the searched value), task_run
+  (kind + target), triage (engine), merge_preview, relation_add. Sessions are
+  salted per-boot hashes — raw IPs never stored.
+- **Never public**: `/api/stats/summary` + `/api/stats/recent` require the
+  instance's `NEXUS_TOKEN`; tokenless instances (public demo) serve no stats
+  at all.
+- Delivery: `nexus/data/usage-events.jsonl` (append-only tail) →
+  `nexus-usage-deliver.service` inserts into the concierge hub's events table
+  (`source='nexus'`, kind `osint-<event>`, message = the lookup) — visible in
+  the concierge feed. Optional `USAGE_WEBHOOK_URL` env POSTs each event
+  (fire-and-forget, 3s) to any pipeline endpoint.
+
+## Subject intake & the ordered investigation
+
+- **Intake** — `POST /api/cases/{id}/intake` / `POST /api/intake` (UI: "＋
+  subject"; the osint hub's **Open in NEXUS** posts it too): one form for
+  everything known about a person — name, aliases, usernames, emails, phones,
+  domains, photo URLs, location, notes, plus a finished hub scan (`hub_job` /
+  `hub_snapshot`). Identifiers link to the person (`uses` 0.9); `run:true`
+  queues the investigation.
+- **`investigate`** on a `person` — the ordered pathway, each step a log line:
+  ① anchors (emails → registrations, gravatar, HIBP) ② name discovery (GitHub
+  full-name search, Bluesky + Mastodon actor search, web results) ③ pattern
+  candidates derived from the name ④ sweep of every handle through the hub ⑤
+  profile enrichment (display name, avatar, bio, links) ⑥ identity scoring and
+  pivots. A handle nobody vouched for gets a fast first pass (sherlock only);
+  supplied, linked or name-confirmed handles get the full site list.
+- **`link_names`** on a `username` — handle-first: sweep the handle, read its
+  profiles, pull or confirm the name behind it, then investigate that person.
+- **`email_waterfall`** on an `email` — registrations → profiles → handles.
+- **`person_sweep`** — steps ③–⑥ only (kept for the coverage tab + monitors).
+- Results model: one `social_profile` per (handle, platform) hung off the
+  `username` with `has_profile`; the handle carries `identity_score`
+  (0–100), `identity_verdict` and the `identity_signals` behind it. The UI
+  folds candidates identity has not vouched for (score < 70) into ▾ boxes.
+- **How identity is scored** (a heuristic, 0–100, the signals are on every
+  handle): supplied by the analyst +55 · found by name search +45 · a profile
+  that publishes the subject's name +30 · the handle *is* the name +20
+  (contains it +15, one name token +6) · bare first/last name −20 · platforms
+  that light up for most candidates −25 (softened to −10 when the handle is
+  the name itself and publishes it). ≥70 likely-match, 40–69 possible-match,
+  below noise. A display name is public text, not proof: "likely" means *this
+  account publishes the subject's name* — confirm before acting on it.
+- **GitHub quota.** Name discovery and profile reads use the key-less GitHub
+  API: 60 core + 10 search requests an hour per IP, shared by every process
+  on the machine. A deep investigation makes more than 60 profile reads, so
+  late reads answer 403 (logged, skipped) until the hour turns. Set
+  `GITHUB_TOKEN` (read-only, no scopes needed for public data) on nexus-server
+  for 5,000/hour.
+- Authorized use only.
+
+## Public demo topology (stable, 2026-09-23)
+
+- **Search is private (2026-12-19).** Every non-GET under `/api` from a caller
+  that is neither bearing a valid token nor a trusted local connection answers
+  401 (`search_private` / `read_only`); GETs stay open so a public instance can
+  still show a curated case. To let people *search* a public instance, set
+  `NEXUS_TOKEN` on it and give them the token (Settings → nexus_token) — or
+  set `NEXUS_PUBLIC_SEARCH=1` to deliberately opt out.
+- **https://nexus.qalarc.com** — workbench UI, Cloudflare Pages project
+  `nexus` (deploys via `wrangler pages deploy nexus/webui/dist` with
+  `CLOUDFLARE_API_TOKEN` from qalarc.ai/.dev.vars).
+- **https://nexus-api.qalarc.com** — public sandbox API (:8802) via the
+  **named tunnel `nexus`** (`cloudflared-nexus.service`, run token in
+  `~/.config/cloudflared/nexus.env` 0600; ingress managed remotely via the
+  `CLOUDFLARE_TUNNEL_TOKEN` API token). Fresh `demo.db`, NO operator secrets
+  (`JEV_API_KEY=sentinel` defeats the ~/.secrets fallback — triage runs
+  heuristic until a visitor brings their own Jev key in Settings, which
+  lands in the demo overlay and flips jev up).
+- **https://workbench.qalarc.com** — private instance (:8801) on the same
+  tunnel; bearer-token gated (`NEXUS_TOKEN` in `~/.config/nexus/env`).
+- `qalarc.ai/projects/nexus/demo-endpoint.json` pins the sandbox URL; the
+  landing page reads it at load and auto-connects. (Quick-tunnel watcher
+  retired 2026-09-23 — re-enable `nexus-demo-watch.service` only if the
+  named tunnel is gone.)
 
 ## archon (`archon`)
 

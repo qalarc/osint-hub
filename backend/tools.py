@@ -152,7 +152,9 @@ def _revimg(value: str, opts: dict):
 
 
 def _sherlock(value: str, opts: dict):
-    cmd = ["sherlock", value, "--timeout", str(int(opts.get("timeout", 10)))]
+    # --no-txt: sherlock drops a <username>.txt report into its working
+    # directory (the repo root for the service). Results are read from stdout.
+    cmd = ["sherlock", value, "--no-txt", "--timeout", str(int(opts.get("timeout", 10)))]
     for s in opts.get("sites") or []:
         cmd += ["--site", str(s)]
     return cmd, None

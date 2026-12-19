@@ -141,11 +141,12 @@ export function truncate(s: string, n: number): string {
 
 // ---------------------------------------------------------------- modals
 
-/** Generic centered modal. Returns {close}. Backdrop click / Esc close. */
+/** Generic centered modal. Returns {close}. Backdrop click / Esc close.
+ *  `wide` = 560px, `xl` = 780px (two-column forms). */
 export function openModal(
   title: string,
   build: (body: HTMLElement, close: () => void) => void,
-  opts?: { wide?: boolean },
+  opts?: { wide?: boolean; xl?: boolean },
 ): { close: () => void } {
   const backdrop = h('div', { class: 'modal-backdrop' });
   const close = (): void => {
@@ -155,7 +156,8 @@ export function openModal(
   };
   const onKey = (e: KeyboardEvent): void => { if (e.key === 'Escape') close(); };
   document.addEventListener('keydown', onKey);
-  const panel = h('div', { class: `modal${opts?.wide ? ' modal-wide' : ''}`, role: 'dialog', 'aria-modal': 'true' },
+  const size = opts?.xl ? ' modal-xl' : opts?.wide ? ' modal-wide' : '';
+  const panel = h('div', { class: `modal${size}`, role: 'dialog', 'aria-modal': 'true' },
     h('div', { class: 'modal-head' },
       h('span', { class: 'panel-label' }, title),
       h('button', { class: 'btn btn-ghost btn-sm', onclick: close, 'aria-label': 'close', type: 'button' }, '✕'),

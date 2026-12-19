@@ -50,6 +50,15 @@ pub fn normalize(etype: &str, label: &str) -> String {
     }
 }
 
+/// A usable username handle: 1–64 chars of `[A-Za-z0-9._-]`, starting with a
+/// letter or digit (matches the hub's scan validation).
+pub fn is_valid_handle(s: &str) -> bool {
+    let n = s.chars().count();
+    (1..=64).contains(&n)
+        && s.chars().next().is_some_and(|c| c.is_ascii_alphanumeric())
+        && s.chars().all(|c| c.is_ascii_alphanumeric() || "._-".contains(c))
+}
+
 /// Jaro-Winkler similarity via the `strsim` crate (1.0 = identical).
 pub fn similarity(a: &str, b: &str) -> f64 {
     strsim::jaro_winkler(a, b)

@@ -78,6 +78,19 @@ CREATE INDEX IF NOT EXISTS ix_evidence_subject ON evidence(subject);
 CREATE INDEX IF NOT EXISTS ix_timeline_case ON timeline(case_id, ts);
 "#;
 
+/// V2: anonymous usage analytics (no IPs — salted per-boot session hashes).
+const MIGRATION_V2: &str = r#"
+CREATE TABLE IF NOT EXISTS usage_events (
+    id TEXT PRIMARY KEY,
+    ts TEXT NOT NULL,
+    session_hash TEXT NOT NULL,
+    kind TEXT NOT NULL,
+    detail TEXT NOT NULL DEFAULT '',
+    agg_key TEXT NOT NULL DEFAULT ''
+);
+CREATE INDEX IF NOT EXISTS ix_usage_ts ON usage_events(ts);
+"#;
+
 /// Case store. All methods take `&self`; the connection sits behind a Mutex.
 pub struct Store {
     conn: Mutex<Connection>,
@@ -96,9 +109,21 @@ impl Store {
     fn init(conn: Connection) -> Result<Self> {
         conn.execute_batch("PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL;")?;
         conn.execute_batch(MIGRATION_V1)?;
+        conn.execute_batch(MIGRATION_V2)?;
+        // v3: add agg_key to usage_events when upgrading pre-v3 DBs
+        let has_agg: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM pragma_table_info('usage_events') WHERE name = 'agg_key'",
+            [],
+            |r| r.get(0),
+        )?;
+        if has_agg == 0 {
+            conn.execute_batch(
+                "ALTER TABLE usage_events ADD COLUMN agg_key TEXT NOT NULL DEFAULT ''",
+            )?;
+        }
         let version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
-        if version < 1 {
-            conn.pragma_update(None, "user_version", 1)?;
+        if version < 3 {
+            conn.pragma_update(None, "user_version", 3)?;
         }
         Ok(Self { conn: Mutex::new(conn) })
     }
@@ -316,6 +341,43 @@ impl Store {
         Ok(())
     }
 
+    /// Rescore a relation: set its confidence and merge keys into its evidence.
+    /// `add_relation` only ever raises confidence, so this is the way down
+    /// (identity scoring both promotes and demotes a person→handle link).
+    pub fn update_relation(
+        &self,
+        id: &str,
+        confidence: Option<f64>,
+        evidence: Option<Value>,
+    ) -> Result<Relation> {
+        let conn = self.conn()?;
+        let mut stmt = conn.prepare("SELECT * FROM relations WHERE id = ?1")?;
+        let mut rel = stmt
+            .query_row(params![id], relation_from_row)
+            .optional()?
+            .ok_or_else(|| NexusError::NotFound(format!("relation {id}")))?;
+        drop(stmt);
+        rel.confidence = confidence.unwrap_or(rel.confidence);
+        if let Some(new) = evidence {
+            rel.evidence = Some(match rel.evidence.take() {
+                Some(old) => merge_data_objects(&old, &new),
+                None => new,
+            });
+        }
+        conn.execute(
+            "UPDATE relations SET confidence = ?2, evidence = ?3 WHERE id = ?1",
+            params![
+                id,
+                rel.confidence,
+                rel.evidence
+                    .as_ref()
+                    .filter(|v: &&Value| v.is_object())
+                    .map(|v| serde_json::to_string(v).unwrap_or_default())
+            ],
+        )?;
+        Ok(rel)
+    }
+
     pub fn list_relations(&self, case_id: &str) -> Result<Vec<Relation>> {
         let conn = self.conn()?;
         let mut stmt = conn.prepare(
@@ -421,6 +483,133 @@ impl Store {
         )?;
         let rows = stmt
             .query_map(params![case_id], event_from_row)?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
+    // --------------------------------------------------------------- usage
+
+    /// Record an anonymous usage event. `session_hash` is a salted per-boot
+    /// hash (never an IP); `detail` is a short human string for the
+    /// operator-only feed (e.g. "username fivelidz").
+    pub fn add_usage_event(&self, session_hash: &str, kind: &str, detail: &str) -> Result<()> {
+        let conn = self.conn()?;
+        // aggregation key = leading token ("username fivelidz" → "username")
+        let agg_key = detail.split_whitespace().next().unwrap_or("");
+        conn.execute(
+            "INSERT INTO usage_events (id, ts, session_hash, kind, detail, agg_key)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            params![new_id("u"), now_iso(), session_hash, kind, detail, agg_key],
+        )?;
+        Ok(())
+    }
+
+    /// Aggregate usage summary for the stats endpoints. `days` = length of
+    /// the per-day series (zero-filled, oldest first).
+    pub fn usage_summary(&self, days: usize) -> Result<UsageSummary> {
+        let conn = self.conn()?;
+
+        let mut totals = UsageTotals {
+            cases: conn.query_row("SELECT COUNT(*) FROM cases", [], |r| r.get::<_, i64>(0))?,
+            entities: conn
+                .query_row("SELECT COUNT(*) FROM entities", [], |r| r.get::<_, i64>(0))?,
+            ..Default::default()
+        };
+        totals.lookups = conn.query_row(
+            "SELECT COUNT(*) FROM usage_events WHERE kind = 'entity_add'",
+            [],
+            |r| r.get(0),
+        )?;
+        totals.tasks = conn.query_row(
+            "SELECT COUNT(*) FROM usage_events WHERE kind = 'task_run'",
+            [],
+            |r| r.get(0),
+        )?;
+        totals.triages = conn.query_row(
+            "SELECT COUNT(*) FROM usage_events WHERE kind = 'triage'",
+            [],
+            |r| r.get(0),
+        )?;
+        totals.sessions_today = conn.query_row(
+            "SELECT COUNT(DISTINCT session_hash) FROM usage_events WHERE substr(ts, 1, 10) = ?1",
+            params![now_iso().get(..10).unwrap_or("")],
+            |r| r.get(0),
+        )?;
+
+        // per-day series, zero-filled, oldest first
+        let mut day_rows = Vec::new();
+        let today = chrono::Utc::now();
+        for back in (0..days).rev() {
+            let date = (today - chrono::Duration::days(back as i64))
+                .format("%Y-%m-%d")
+                .to_string();
+            let lookups: i64 = conn.query_row(
+                "SELECT COUNT(*) FROM usage_events WHERE kind = 'entity_add' AND substr(ts, 1, 10) = ?1",
+                params![date],
+                |r| r.get(0),
+            )?;
+            let tasks: i64 = conn.query_row(
+                "SELECT COUNT(*) FROM usage_events WHERE kind = 'task_run' AND substr(ts, 1, 10) = ?1",
+                params![date],
+                |r| r.get(0),
+            )?;
+            let cases: i64 = conn.query_row(
+                "SELECT COUNT(*) FROM usage_events WHERE kind = 'case_create' AND substr(ts, 1, 10) = ?1",
+                params![date],
+                |r| r.get(0),
+            )?;
+            let sessions: i64 = conn.query_row(
+                "SELECT COUNT(DISTINCT session_hash) FROM usage_events WHERE substr(ts, 1, 10) = ?1",
+                params![date],
+                |r| r.get(0),
+            )?;
+            day_rows.push(UsageDay {
+                date,
+                lookups,
+                tasks,
+                cases,
+                sessions,
+            });
+        }
+
+        let top = |kind: &str| -> Result<Vec<UsageTopEntry>> {
+            let mut stmt = conn.prepare(
+                "SELECT agg_key, COUNT(*) AS n FROM usage_events
+                 WHERE kind = ?1 GROUP BY agg_key ORDER BY n DESC LIMIT 8",
+            )?;
+            let rows = stmt
+                .query_map(params![kind], |r| {
+                    Ok(UsageTopEntry {
+                        key: r.get(0)?,
+                        n: r.get(1)?,
+                    })
+                })?
+                .collect::<std::result::Result<Vec<_>, _>>()?;
+            Ok(rows)
+        };
+
+        Ok(UsageSummary {
+            totals,
+            days: day_rows,
+            top_etypes: top("entity_add")?,
+            top_task_kinds: top("task_run")?,
+        })
+    }
+
+    /// Most recent usage events (operator-only feed upstream).
+    pub fn usage_recent(&self, limit: usize) -> Result<Vec<UsageEvent>> {
+        let conn = self.conn()?;
+        let mut stmt = conn.prepare(
+            "SELECT ts, kind, detail FROM usage_events ORDER BY ts DESC, id DESC LIMIT ?1",
+        )?;
+        let rows = stmt
+            .query_map(params![limit as i64], |r| {
+                Ok(UsageEvent {
+                    ts: r.get(0)?,
+                    kind: r.get(1)?,
+                    detail: r.get(2)?,
+                })
+            })?
             .collect::<std::result::Result<Vec<_>, _>>()?;
         Ok(rows)
     }
@@ -1329,4 +1518,51 @@ mod tests {
         assert_eq!(extract_section(md, "Missing"), None);
         assert_eq!(extract_section("## Open questions\n\n", "Open questions").unwrap(), "");
     }
+}
+
+// ------------------------------------------------------------------ usage
+
+/// Aggregated usage totals for the stats endpoints.
+#[derive(Debug, Default, Clone, serde::Serialize)]
+pub struct UsageTotals {
+    pub cases: i64,
+    pub entities: i64,
+    pub lookups: i64,
+    pub tasks: i64,
+    pub triages: i64,
+    pub sessions_today: i64,
+}
+
+/// One day of the per-day series (zero-filled).
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct UsageDay {
+    pub date: String,
+    pub lookups: i64,
+    pub tasks: i64,
+    pub cases: i64,
+    pub sessions: i64,
+}
+
+/// One entry of a "top" list.
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct UsageTopEntry {
+    pub key: String,
+    pub n: i64,
+}
+
+/// Full summary payload for `GET /api/stats/summary`.
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct UsageSummary {
+    pub totals: UsageTotals,
+    pub days: Vec<UsageDay>,
+    pub top_etypes: Vec<UsageTopEntry>,
+    pub top_task_kinds: Vec<UsageTopEntry>,
+}
+
+/// One recent usage event (operator-only feed).
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct UsageEvent {
+    pub ts: String,
+    pub kind: String,
+    pub detail: String,
 }

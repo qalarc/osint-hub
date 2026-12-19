@@ -14,6 +14,8 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
+import calibrate
+import hits
 from tools import TOOLS, resolve_exe, strip_ansi
 
 JOBS_DIR = Path(__file__).resolve().parent.parent / "data" / "jobs"
@@ -87,6 +89,8 @@ class Job:
             for t in tools
             if TOOLS.get(t, {}).get("kind") == qt
         ]
+        self.hits: list[dict] = []  # ranked, cross-tool merged — set by _finalize
+        self.verify: dict = {"state": "pending"}  # page check of the top hits — _post_scan
         self.events: list[dict] = []
         self.lock = threading.Lock()
 
@@ -113,6 +117,8 @@ class Job:
                 "started_at": self.started_at,
                 "finished_at": self.finished_at,
                 "results": [dict(r) for r in self.results],
+                "hits": list(self.hits),
+                "verify": dict(self.verify),
                 "log_tail": "\n".join(log_lines[-log_tail:]),
             }
 
@@ -196,24 +202,87 @@ class JobsManager:
                 status=res["status"],
             )
             job.persist()
-        # post-scan Jev grading (Laya osint-grading dataset) — optional, never fatal
-        if os.environ.get("OSINT_GRADE", "1") != "0":
-            try:
-                import grading
 
-                grading.grade_job(job)
-            except Exception as exc:  # noqa: BLE001
-                job.emit(
-                    "log",
-                    tool="grader",
-                    qtype=None,
-                    line=f"[hub] grading skipped: {type(exc).__name__}: {exc}",
-                )
+        self._finalize(job)
         job.status = (
             "error" if all(r["status"] == "error" for r in job.results) else "done"
         )
         job.finished_at = time.time()
         job.emit("job_done", status=job.status)
+        job.persist()
+
+        # Post-scan housekeeping runs off the job's critical path, so a finished
+        # scan is readable at once: the hub checks the top hit pages itself
+        # (a 404 today demotes the hit), then Jev grades what is left (Laya
+        # osint-grading dataset). The soft-404 control probe that keeps the
+        # false-positive set fresh runs alongside.
+        threading.Thread(target=self._post_scan, args=(job,), daemon=True).start()
+        if any(qt == "username" for qt, _ in job.queries):
+            calibrate.maybe_run(self)
+
+    def _post_scan(self, job: Job) -> None:
+        try:
+            if os.environ.get("OSINT_HUB_VERIFY", "1") != "0" and job.status != "error":
+                hits.verify_hits(job)
+            else:
+                with job.lock:
+                    job.verify = {"state": "done", "checked": 0, "skipped": True}
+        except Exception as exc:  # noqa: BLE001 — the page check is advisory
+            job.emit(
+                "log",
+                tool="hub",
+                qtype=None,
+                line=f"[hub] page check failed: {type(exc).__name__}: {exc}",
+            )
+            with job.lock:
+                job.verify = {**job.verify, "state": "done", "error": type(exc).__name__}
+        job.persist()
+        if os.environ.get("OSINT_GRADE", "1") != "0":
+            self._grade(job)
+
+    def _finalize(self, job: Job) -> None:
+        """Merge hits across tools and tier them (soft-404 → corroborated)."""
+        try:
+            job.hits = hits.build_hits(job.results, job.queries[0][0] if len(job.queries) == 1 else "")
+        except Exception as exc:  # noqa: BLE001 — ranking must never fail a scan
+            job.emit(
+                "log", tool="hub", qtype=None, line=f"[hub] hit ranking failed: {exc}"
+            )
+            return
+        counts = hits.tier_counts(job.hits)
+        job.emit(
+            "log",
+            tool="hub",
+            qtype=None,
+            line=f"[hub] ranked hits: {hits.summary_line(job.hits)}",
+        )
+        if counts["filtered"]:
+            job.emit(
+                "log",
+                tool="hub",
+                qtype=None,
+                line="[hub] filtered hits answer 200 for any username — shown, not counted",
+            )
+
+    def _grade(self, job: Job) -> None:
+        try:
+            import grading
+
+            def attach(item: dict, tier: str) -> None:
+                item["jev"] = {"tier": tier}
+
+            # grade the trustworthy hits first — the 20-item cap should not be
+            # spent on soft-404s
+            for res in job.results:
+                res["found"].sort(key=lambda i: -i.get("score", 0))
+            grading.grade_job(job, on_item=attach)
+        except Exception as exc:  # noqa: BLE001
+            job.emit(
+                "log",
+                tool="grader",
+                qtype=None,
+                line=f"[hub] grading skipped: {type(exc).__name__}: {exc}",
+            )
         job.persist()
 
     def _run_tool(self, job: Job, res: dict) -> None:

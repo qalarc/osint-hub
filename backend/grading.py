@@ -147,8 +147,12 @@ def _dataset_path() -> Path:
     return DEFAULT_DATASET if DEFAULT_DATASET.parent.is_dir() else FALLBACK_DATASET
 
 
-def grade_job(job) -> int:
-    """Grade a finished job's found hits. Returns rows written. Never raises."""
+def grade_job(job, on_item=None) -> int:
+    """Grade a finished job's found hits. Returns rows written. Never raises.
+
+    on_item(item, tier) — called for each graded hit so the caller can surface
+    the verdict on the result item (the dataset row stays the source of truth).
+    """
     key = _key()
     if key is None:
         return 0
@@ -190,6 +194,11 @@ def grade_job(job) -> int:
                 rows += 1
             except OSError:
                 return rows
+            if on_item:
+                try:
+                    on_item(item, answers["tier"])
+                except Exception:  # noqa: BLE001 — surfacing is best-effort
+                    pass
     if rows:
         job.emit(
             "log",

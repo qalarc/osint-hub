@@ -1,11 +1,18 @@
 //! Connector implementations + shared ingestion helpers.
 
 pub mod archon;
+pub mod breaches;
+pub mod enrich;
 pub mod flowsint;
+pub mod glm;
+pub mod identity;
+pub mod gravatar;
 pub mod hub;
 pub mod jev;
 pub mod laya;
+pub mod namesearch;
 pub mod openplanter;
+pub mod person;
 pub mod websearch;
 
 /// Running totals for a task's ingestion work.
@@ -14,6 +21,8 @@ pub struct IngestCounts {
     pub entities: usize,
     pub relations: usize,
     pub evidence: usize,
+    /// Soft-404 hits kept as evidence only (never graph nodes).
+    pub filtered: usize,
 }
 
 impl IngestCounts {
@@ -21,6 +30,7 @@ impl IngestCounts {
         self.entities += other.entities;
         self.relations += other.relations;
         self.evidence += other.evidence;
+        self.filtered += other.filtered;
     }
 }
 

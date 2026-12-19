@@ -342,3 +342,37 @@ fn export_shape_round_trip() {
     assert_eq!(back, e);
     assert!(json.contains("\"etype\":\"website\""));
 }
+
+#[test]
+fn usage_events_summary_and_recent() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::open(&dir.path().join("usage.db")).unwrap();
+    let case = store.create_case("usage case", "", &[]).unwrap();
+    store
+        .add_entity(
+            &case.id,
+            NewEntity::new(EType::Username, "fivelidz"),
+        )
+        .unwrap();
+    for _ in 0..3 {
+        store.add_usage_event("sess1", "entity_add", "username").unwrap();
+    }
+    store.add_usage_event("sess2", "task_run", "hub_scan").unwrap();
+    store.add_usage_event("sess2", "triage", "jev").unwrap();
+
+    let s = store.usage_summary(14).unwrap();
+    assert_eq!(s.totals.cases, 1);
+    assert!(s.totals.entities >= 1);
+    assert_eq!(s.totals.lookups, 3);
+    assert_eq!(s.totals.tasks, 1);
+    assert_eq!(s.totals.triages, 1);
+    assert_eq!(s.totals.sessions_today, 2);
+    assert_eq!(s.days.len(), 14);
+    assert_eq!(s.days.last().unwrap().lookups, 3);
+    assert!(s.top_etypes.iter().any(|e| e.key == "username" && e.n == 3));
+    assert!(s.top_task_kinds.iter().any(|e| e.key == "hub_scan" && e.n == 1));
+
+    let recent = store.usage_recent(2).unwrap();
+    assert_eq!(recent.len(), 2);
+    assert!(recent.iter().all(|e| !e.ts.is_empty()));
+}
