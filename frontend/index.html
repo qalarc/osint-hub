@@ -1095,8 +1095,8 @@ dialog::backdrop{background:rgba(10,6,8,.62);-webkit-backdrop-filter:blur(3px);b
   </div>
   <div class="field">
     <label for="settingsNexusToken">NEXUS access token</label>
-    <input id="settingsNexusToken" type="password" placeholder="only if that NEXUS requires one" autocomplete="off">
-    <p class="micro">Forwarded with the handoff so the new NEXUS tab is signed in.</p>
+    <input id="settingsNexusToken" type="password" placeholder="only if that NEXUS needs a different one" autocomplete="off">
+    <p class="micro">Forwarded with the handoff so the new NEXUS tab is signed in. Leave empty to reuse the access key above — the public NEXUS accepts the same one.</p>
   </div>
   <div class="modal-actions">
     <button id="settingsClose" class="btn btn-ghost" type="button">Close</button>
@@ -2839,7 +2839,17 @@ function nexusApi() {
   } catch (_) { return nexusUi(); }
 }
 
-function getNexusToken() { return lsGet(LS_NEXUS_TOKEN) || ''; }
+const DEFAULT_NEXUS_API = 'https://nexus-api.qalarc.com';
+
+/* No NEXUS token of its own: the hub's access key doubles as it. The public
+   hub and the NEXUS sandbox behind it are issued one key, so the analyst
+   enters it once. Only for that default API host — never sent to a NEXUS
+   address the analyst typed in themselves. */
+function getNexusToken() {
+  const own = lsGet(LS_NEXUS_TOKEN);
+  if (own) return own;
+  return nexusApi().replace(/\/+$/, '') === DEFAULT_NEXUS_API ? getToken() : '';
+}
 
 function applyNexusLink() {
   const a = $('#nexusLink');

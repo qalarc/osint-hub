@@ -15,7 +15,8 @@ Tools:
   osint_search_pivots()        – instant topic/person search launchers (no hub needed)
 
 Run:    backend/.venv/bin/python mcp/server.py
-Env:    OSINT_HUB_URL, OSINT_HUB_TOKEN (if the hub requires auth)
+Env:    OSINT_HUB_URL, OSINT_HUB_TOKEN (if the hub requires auth),
+        OSINT_ACCESS_KEY (the public lite engine's key — search there is private)
 Results are heuristic — agents should verify before acting on findings.
 """
 
@@ -43,6 +44,9 @@ mcp = MCPServer(
 )
 
 TOKEN = os.environ.get("OSINT_HUB_TOKEN", "")
+# The lite engine takes its own key; an instance set up before the two were
+# split may still carry it under the hub's name.
+LITE_TOKEN = os.environ.get("OSINT_ACCESS_KEY") or TOKEN
 _CANDIDATES: list[str] = []
 if os.environ.get("OSINT_HUB_URL"):
     _CANDIDATES.append(os.environ["OSINT_HUB_URL"].rstrip("/"))
@@ -70,7 +74,7 @@ _cache: dict = {"base": None, "mode": None}
 
 
 # ---------------------------------------------------------------- hub client
-def _http(method: str, url: str, body=None, timeout: float = 45):
+def _http(method: str, url: str, body=None, timeout: float = 45, token: str | None = None):
     data = json.dumps(body).encode() if body is not None else None
     req = urllib.request.Request(url, data=data, method=method)
     req.add_header("Content-Type", "application/json")
@@ -79,8 +83,9 @@ def _http(method: str, url: str, body=None, timeout: float = 45):
         "User-Agent",
         "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0 Safari/537.36 qalarc-osint-mcp/1.0",
     )
-    if TOKEN:
-        req.add_header("Authorization", f"Bearer {TOKEN}")
+    tok = TOKEN if token is None else token
+    if tok:
+        req.add_header("Authorization", f"Bearer {tok}")
     with urllib.request.urlopen(req, timeout=timeout) as r:
         raw = r.read().decode()
         return json.loads(raw) if raw else {}
@@ -92,6 +97,16 @@ def _health(base: str):
         return h if h.get("ok") else None
     except Exception:
         return None
+
+
+def _lite(base: str, path: str, payload: dict, timeout: float) -> dict:
+    """One call to the lite engine; a locked deployment says so by name."""
+    try:
+        return _http("POST", base + path, payload, timeout=timeout, token=LITE_TOKEN)
+    except urllib.error.HTTPError as exc:
+        if exc.code == 401:
+            raise RuntimeError(f"{base} is locked — set OSINT_ACCESS_KEY") from exc
+        raise
 
 
 def _resolve():
@@ -205,12 +220,7 @@ def _lite_or_full_case(
     out = {"hub": base, "mode": "lite", "subjects": {}}
     if value.get("username"):
         try:
-            r = _http(
-                "POST",
-                base + "/api/lite/check",
-                {"value": value["username"]},
-                timeout=60,
-            )
+            r = _lite(base, "/api/lite/check", {"value": value["username"]}, timeout=60)
             out["subjects"]["username"] = {
                 "value": value["username"],
                 "tools": {
@@ -225,9 +235,7 @@ def _lite_or_full_case(
             out["subjects"]["username"] = {"error": str(exc)[:200]}
     if value.get("phone"):
         try:
-            r = _http(
-                "POST", base + "/api/lite/pivots", {"value": value["phone"]}, timeout=30
-            )
+            r = _lite(base, "/api/lite/pivots", {"value": value["phone"]}, timeout=30)
             info = r.get("info", [])
             out["subjects"]["phone"] = {
                 "value": value["phone"],

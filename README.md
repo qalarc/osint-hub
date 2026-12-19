@@ -85,8 +85,16 @@ Full env reference: `backend/.env.example`.
 
 The **frontend** is a single static file → deployable to Cloudflare Pages (see
 `~/projects/qalarc.ai/CLOUDFLARE_DEPLOYMENT.md` for account specifics):
-either its own Pages project (`osint.qalarc.com`) or a route under the main site.
-The API base URL is set at runtime in the UI (Settings ⚙ → API base).
+either its own Pages project (`osint.qalarc.com`, project `qalarc-osint`) or a
+route under the main site. The API base URL is set at runtime in the UI
+(Settings ⚙ → API base).
+
+**Search on the public lite engine is private.** Set the Pages secret
+`OSINT_ACCESS_KEY` on the project; `/api/lite/check` and `/api/lite/pivots`
+answer 401 until the request carries it (`Authorization: Bearer`). In the page
+it is entered once (Settings ⚙ → access key) and doubles as the NEXUS token
+for the default NEXUS API, so **Open in NEXUS** needs no second key. The hub's
+MCP server reads the same key as `OSINT_ACCESS_KEY`.
 
 The **backend cannot run on Cloudflare Pages** (it spawns local scanner processes).
 Options, in order of sanity:
