@@ -133,7 +133,15 @@ def parse_phoneinfoga_info(line: str) -> Optional[dict]:
 
 
 def _holehe(value: str, opts: dict):
-    return ["holehe", value, "--no-color", "--no-clear"], None
+    # through the runner: the console script asks pypi.org for a newer version
+    # on every run and installs it in place (see runners/holehe_noupdate.py)
+    return [
+        str(VENV_BIN / "python"),
+        str(BASE_DIR / "runners" / "holehe_noupdate.py"),
+        value,
+        "--no-color",
+        "--no-clear",
+    ], None
 
 
 def _revimg(value: str, opts: dict):
@@ -154,7 +162,17 @@ def _revimg(value: str, opts: dict):
 def _sherlock(value: str, opts: dict):
     # --no-txt: sherlock drops a <username>.txt report into its working
     # directory (the repo root for the service). Results are read from stdout.
-    cmd = ["sherlock", value, "--no-txt", "--timeout", str(int(opts.get("timeout", 10)))]
+    # --local: the site list bundled with the installed version. Without it
+    # sherlock downloads the live list from GitHub at the start of every run,
+    # so what gets probed is whatever upstream holds at that moment.
+    cmd = [
+        "sherlock",
+        value,
+        "--no-txt",
+        "--local",
+        "--timeout",
+        str(int(opts.get("timeout", 10))),
+    ]
     for s in opts.get("sites") or []:
         cmd += ["--site", str(s)]
     return cmd, None

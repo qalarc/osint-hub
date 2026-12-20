@@ -2,9 +2,15 @@
 
 from __future__ import annotations
 
+import contextlib
+import importlib.util
+import io
 import os
+import subprocess
+import sys
 import threading
 import unittest
+from pathlib import Path
 from unittest import mock
 
 import hits
@@ -204,6 +210,76 @@ class RetiredTools(unittest.TestCase):
             with mock.patch.object(jobs, "resolve_exe", return_value=None):
                 with self.assertRaises(FileNotFoundError):  # past the retired branch
                     jobs.JobsManager.__new__(jobs.JobsManager)._run_tool(FakeJob([res]), res)
+
+
+class NoSelfUpdate(unittest.TestCase):
+    """A scanner must not install code, or change what it probes, mid-job.
+
+    Read from the installed packages as text (2026-12-20), nothing of theirs run:
+    holehe 1.61's maincore() calls check_update() *before* it reads its
+    arguments — a GET to pypi.org, then `pip3 install --upgrade holehe` when the
+    versions differ, then exit. No flag turns it off, so the hub runs it through
+    backend/runners/holehe_noupdate.py. sherlock downloads the live site list
+    from GitHub at the start of every run unless told --local; maigret updates
+    its list unless told --no-autoupdate.
+    """
+
+    def test_holehe_runs_through_the_runner(self):
+        cmd, _ = tools.TOOLS["holehe"]["build"]("a@b.co", {})
+        self.assertTrue(cmd[0].endswith("/.venv/bin/python"))
+        self.assertTrue(cmd[1].endswith("runners/holehe_noupdate.py"))
+        self.assertEqual(cmd[2:], ["a@b.co", "--no-color", "--no-clear"])
+        self.assertTrue(Path(cmd[1]).is_file())
+
+    def test_the_runner_works_the_way_the_hub_launches_it(self):
+        # as a script, under the venv python: a file named holehe.py in runners/
+        # passed this file's checks and failed here — it shadowed the package
+        cmd, _ = tools.TOOLS["holehe"]["build"]("a@b.co", {})
+        if not Path(cmd[0]).exists():
+            self.skipTest("no venv python")
+        try:
+            done = subprocess.run(cmd[:2] + ["--help"], capture_output=True, text=True, timeout=60)
+        except FileNotFoundError:
+            self.skipTest("venv python missing")
+        if "not installed" in done.stdout:
+            self.skipTest(done.stdout.strip())
+        self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+        self.assertIn("--no-color", done.stdout)
+
+    def test_username_sweepers_probe_a_pinned_site_list(self):
+        sherlock, _ = tools.TOOLS["sherlock"]["build"]("torvalds", {})
+        maigret, _ = tools.TOOLS["maigret"]["build"]("torvalds", {})
+        self.assertIn("--local", sherlock)
+        self.assertIn("--no-autoupdate", maigret)
+
+    def test_stock_main_reaches_for_the_network_the_runner_does_not(self):
+        sys.path.insert(0, str(tools.BASE_DIR))
+        try:
+            find = importlib.util.find_spec
+            if find("holehe") is None or find("runners.holehe_noupdate") is None:
+                self.skipTest("holehe not installed")
+            from holehe import core
+            from runners import holehe_noupdate as runner
+        finally:
+            sys.path.remove(str(tools.BASE_DIR))
+        import httpx
+        import inspect
+
+        # main() is trio.run(maincore); the update call is the first line of maincore
+        self.assertIn("check_update()", inspect.getsource(core.maincore))
+        stock = core.check_update
+        offline = mock.patch.object(httpx, "get", side_effect=AssertionError("reached for pypi.org"))
+        try:
+            with offline, mock.patch.object(sys, "argv", ["holehe", "--help"]), contextlib.redirect_stdout(io.StringIO()):
+                with self.assertRaises(AssertionError):  # its own entry point
+                    core.main()
+            with offline, mock.patch.object(sys, "argv", ["holehe", "--help"]), contextlib.redirect_stdout(io.StringIO()) as out:
+                with self.assertRaises(SystemExit) as stop:  # the hub's runner
+                    runner.main()
+            self.assertEqual(stop.exception.code, 0)
+            self.assertIn("--no-color", out.getvalue())
+        finally:
+            core.check_update = stock
 
 
 if __name__ == "__main__":
