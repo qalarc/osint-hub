@@ -246,6 +246,12 @@ class NoSelfUpdate(unittest.TestCase):
         self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
         self.assertIn("--no-color", done.stdout)
 
+    def test_quiet_is_passed_only_when_asked(self):
+        cmd, _ = tools.TOOLS["holehe"]["build"]("a@b.co", {"quiet": True})
+        self.assertIn("--quiet", cmd)
+        cmd, _ = tools.TOOLS["holehe"]["build"]("a@b.co", {})
+        self.assertNotIn("--quiet", cmd)
+
     def test_username_sweepers_probe_a_pinned_site_list(self):
         sherlock, _ = tools.TOOLS["sherlock"]["build"]("torvalds", {})
         maigret, _ = tools.TOOLS["maigret"]["build"]("torvalds", {})

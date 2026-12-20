@@ -1,7 +1,8 @@
 """Qalarc OSINT Hub — FastAPI backend wrapping local OSINT scanner tools.
 
 Run: scripts/run.sh  (or: cd backend && .venv/bin/uvicorn app:app --port 8788)
-Env: see .env.example — OSINT_HUB_TOKEN, OSINT_HUB_RATE_LIMIT, OSINT_HUB_MAX_CONCURRENT,
+Env: see .env.example — OSINT_HUB_TOKEN, OSINT_HUB_RATE_LIMIT, OSINT_HUB_RATE_LIMIT_TRUSTED
+(loopback and token-holding callers), OSINT_HUB_MAX_CONCURRENT,
      OSINT_HUB_CORS, SEARCHPHONE_ENABLED.
 """
 
@@ -47,6 +48,15 @@ IMAGE_URL_RE = re.compile(r"^https?://\S{10,2048}$")
 def require_auth(authorization: str | None = Header(default=None)) -> None:
     if AUTH_TOKEN and authorization != f"Bearer {AUTH_TOKEN}":
         raise HTTPException(status_code=401, detail="unauthorized")
+
+
+def trusted_caller(host: str | None, authorization: str | None) -> bool:
+    """A caller the hub can tell apart as its own: the NEXUS connector on this
+    machine (loopback), or anyone holding the hub's token. These draw on a
+    larger scan budget than an anonymous client (OSINT_HUB_RATE_LIMIT_TRUSTED)."""
+    if AUTH_TOKEN and authorization == f"Bearer {AUTH_TOKEN}":
+        return True
+    return host in ("127.0.0.1", "::1", "localhost")
 
 
 class ScanRequest(BaseModel):
@@ -96,7 +106,11 @@ def _validate_single(kind: str, value: str) -> str:
 
 
 @app.post("/api/scan", status_code=202, dependencies=[Depends(require_auth)])
-def scan(req: ScanRequest, request: Request):
+def scan(
+    req: ScanRequest,
+    request: Request,
+    authorization: str | None = Header(default=None),
+):
     if req.type == "multi":
         if not isinstance(req.value, dict):
             raise HTTPException(
@@ -130,9 +144,9 @@ def scan(req: ScanRequest, request: Request):
             400, f"no valid tools selected for: {', '.join(sorted(kinds_present))}"
         )
 
-    allowed, retry = manager.rate.allow(
-        request.client.host if request.client else "anon"
-    )
+    host = request.client.host if request.client else "anon"
+    limiter = manager.rate_trusted if trusted_caller(host, authorization) else manager.rate
+    allowed, retry = limiter.allow(host)
     if not allowed:
         return JSONResponse(
             {"error": f"rate limited: retry in {retry}s"}, status_code=429

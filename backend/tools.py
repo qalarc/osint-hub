@@ -134,14 +134,19 @@ def parse_phoneinfoga_info(line: str) -> Optional[dict]:
 
 def _holehe(value: str, opts: dict):
     # through the runner: the console script asks pypi.org for a newer version
-    # on every run and installs it in place (see runners/holehe_noupdate.py)
-    return [
+    # on every run and installs it in place (see runners/holehe_noupdate.py).
+    # `quiet` (NEXUS always asks for it) drops the checks that can reach the
+    # address's owner — password-recovery requests and a Discord sign-up attempt
+    cmd = [
         str(VENV_BIN / "python"),
         str(BASE_DIR / "runners" / "holehe_noupdate.py"),
         value,
         "--no-color",
         "--no-clear",
-    ], None
+    ]
+    if opts.get("quiet"):
+        cmd.append("--quiet")
+    return cmd, None
 
 
 def _revimg(value: str, opts: dict):

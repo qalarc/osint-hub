@@ -138,6 +138,11 @@ class JobsManager:
         self.max_workers = int(os.environ.get("OSINT_HUB_MAX_CONCURRENT", "2"))
         self.executor = ThreadPoolExecutor(max_workers=self.max_workers)
         self.rate = RateLimiter(os.environ.get("OSINT_HUB_RATE_LIMIT", "20/hour"))
+        # callers the hub can tell apart as its own — the local NEXUS connector,
+        # anyone holding the hub token — draw on a second, larger budget: one
+        # ordered investigation is eight to ten scans, so the 20/hour bucket
+        # locks a real session out after two subjects
+        self.rate_trusted = RateLimiter(os.environ.get("OSINT_HUB_RATE_LIMIT_TRUSTED", "120/hour"))
         self.jobs: "collections.OrderedDict[str, Job]" = collections.OrderedDict()
         self._prune_old_files()
 
