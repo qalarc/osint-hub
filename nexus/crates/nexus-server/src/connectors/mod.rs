@@ -1,18 +1,21 @@
 //! Connector implementations + shared ingestion helpers.
 
 pub mod archon;
+pub mod exposure;
 pub mod breaches;
 pub mod enrich;
 pub mod flowsint;
 pub mod glm;
 pub mod identity;
 pub mod gravatar;
+pub mod hudsonrock;
 pub mod hub;
 pub mod jev;
 pub mod laya;
 pub mod namesearch;
 pub mod openplanter;
 pub mod person;
+pub mod website;
 pub mod websearch;
 
 /// Running totals for a task's ingestion work.

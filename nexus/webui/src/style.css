@@ -1834,3 +1834,43 @@ a.cov-url:hover { text-decoration: underline; }
 .identity-w { flex: none; width: 30px; text-align: right; font-size: 10px; }
 .identity-w.pos { color: var(--green); }
 .identity-w.neg { color: var(--red); }
+
+/* ---- exposure (assessment) -------------------------------------------- */
+.expo-ring-fill { fill: none; stroke: currentColor; stroke-width: 7; stroke-linecap: round; transform: rotate(-90deg); transform-origin: 32px 32px; }
+.expo-low { color: var(--green); }
+.expo-moderate { color: var(--amber); }
+.expo-high { color: #fb923c; }
+.expo-severe { color: var(--red); }
+.expo-none { color: var(--muted); }
+.expo-sev-critical { --sev: #fb7185; }
+.expo-sev-high { --sev: var(--red); }
+.expo-sev-medium { --sev: var(--amber); }
+.expo-sev-low { --sev: var(--muted); }
+.expo-exposed { --out: var(--red); }
+.expo-clear { --out: var(--green); }
+.expo-not_checked { --out: var(--muted); }
+.chip.expo-sev { color: var(--sev); border-color: color-mix(in srgb, var(--sev) 50%, transparent); text-transform: uppercase; letter-spacing: 0.04em; }
+.expo-top { display: flex; gap: 16px; align-items: center; margin-bottom: 14px; flex-wrap: wrap; }
+.expo-score { font-family: var(--mono); font-size: 26px; font-weight: 600; color: var(--text-bright); line-height: 1.1; }
+.expo-score .muted { font-size: 12px; font-weight: 400; }
+.expo-label { font-size: 12px; text-transform: uppercase; letter-spacing: 0.06em; font-weight: 600; }
+.expo-block { margin-bottom: 14px; }
+.expo-chain { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; margin-top: 6px; }
+.expo-step { display: inline-block; padding: 3px 8px; border: 1px solid var(--hairline); border-radius: 999px; font-size: 11px; background: var(--bg-inset); color: var(--text); text-decoration: none; }
+a.expo-step:hover, .expo-link:hover { border-color: var(--accent-dim); color: var(--text-bright); }
+.expo-arrow { color: var(--muted); }
+.expo-h { margin: 16px 0 8px; font-size: 12px; text-transform: uppercase; letter-spacing: 0.06em; color: var(--muted); }
+.expo-finding { border: 1px solid var(--hairline); border-left: 3px solid var(--sev, var(--hairline)); border-radius: 8px; padding: 10px 12px; margin-bottom: 8px; background: var(--bg-inset); }
+.expo-finding-head { display: flex; gap: 8px; align-items: baseline; flex-wrap: wrap; }
+.expo-detail { margin: 6px 0 4px; font-size: 12px; }
+.expo-fix { font-size: 12px; }
+.expo-links { margin-top: 6px; display: flex; gap: 10px; flex-wrap: wrap; }
+.expo-link { font-size: 11px; color: var(--accent); text-decoration: none; border-bottom: 1px dotted var(--accent-dim); }
+.expo-classes { display: flex; flex-direction: column; gap: 6px; }
+.expo-class { display: grid; grid-template-columns: 190px 1fr 92px; gap: 12px; align-items: center; font-size: 11px; }
+.expo-class-mid { display: flex; flex-direction: column; gap: 3px; }
+.expo-bar { height: 5px; border-radius: 3px; background: rgba(255, 255, 255, 0.06); overflow: hidden; }
+.expo-bar > i { display: block; height: 100%; background: var(--out, var(--muted)); }
+.expo-class-state { text-align: right; color: var(--out, var(--muted)); font-family: var(--mono); }
+.expo-note { margin-top: 14px; line-height: 1.5; }
+@media (max-width: 720px) { .expo-class { grid-template-columns: 1fr; } .expo-class-state { text-align: left; } }

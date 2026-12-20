@@ -23,6 +23,7 @@ Tools:
   nexus_merge_preview     "same entity?" gate (jev-calibrated in the gray band)
   nexus_dossier           full markdown dossier for a case
   nexus_brief             journalism article brief (claim ledger, ledes)
+  nexus_exposure         exposure assessment of a person (score, findings, fixes)
   nexus_archon_ask        canon grounding via archon RAG (+ evidence attach)
   nexus_archon_push_case  create/refresh a nexus-<slug> archon sandbox
 
@@ -323,6 +324,17 @@ def nexus_brief(case_id: str) -> str:
     (claim vs evidence status), open questions, source list. Feed this to the
     article writer (chanalyse)."""
     return _text("GET", f"/api/cases/{case_id}/brief.md")
+
+
+@mcp.tool()
+def nexus_exposure(case_id: str, person_id: str = "") -> str:
+    """Exposure assessment of a person in a case (Markdown): what a stranger can
+    learn — score, findings with severity, evidence and fix, the chain from the
+    name alone, and every exposure class marked examined / clear / not examined
+    (not examined is never clean). Read off the case, so run nexus_intake
+    (run=True) first. person_id empty = the case's only person."""
+    q = f"?person={person_id}" if person_id else ""
+    return _text("GET", f"/api/cases/{case_id}/exposure.md{q}")
 
 
 # ---------------------------------------------------------------- archon ---
