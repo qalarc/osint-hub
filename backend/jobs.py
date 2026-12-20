@@ -16,7 +16,7 @@ from pathlib import Path
 
 import calibrate
 import hits
-from tools import TOOLS, resolve_exe, strip_ansi
+from tools import TOOLS, resolve_exe, resolve_tool, strip_ansi
 
 JOBS_DIR = Path(__file__).resolve().parent.parent / "data" / "jobs"
 JOBS_DIR.mkdir(parents=True, exist_ok=True)
@@ -59,7 +59,8 @@ class Job:
         self.id = "j_" + secrets.token_hex(4)
         self.type = type_
         self.value = value
-        self.tools = tools
+        # a retired tool named by a caller is run as its successor
+        self.tools = list(dict.fromkeys(resolve_tool(t) for t in tools))
         self.options = options or {}
         # queries: [(qtype, qvalue)] — "multi" jobs fan out to one run per (query, tool)
         if type_ == "multi" and isinstance(value, dict):
@@ -86,7 +87,7 @@ class Job:
                 "error": None,
             }
             for (qt, qv) in self.queries
-            for t in tools
+            for t in self.tools
             if TOOLS.get(t, {}).get("kind") == qt
         ]
         self.hits: list[dict] = []  # ranked, cross-tool merged — set by _finalize
@@ -307,6 +308,31 @@ class JobsManager:
                 qtype=res.get("qtype"),
                 line=f"[hub] {tool_id} not run (retired): {retired}",
             )
+            return
+        native = spec.get("native")
+        if native:
+            # an in-process tool: nothing is spawned, so nothing outside this
+            # repository runs. The same events as a scanner, so a page watching
+            # the stream sees each fact as it lands.
+            found, info = native(res["qvalue"], job.options)
+            pivots = sum(1 for i in info if i.get("url"))
+            job.emit(
+                "log",
+                tool=tool_id,
+                qtype=res.get("qtype"),
+                line=(
+                    f"[hub] {spec['name']}: {len(found)} match(es), "
+                    f"{len(info) - pivots} fact(s), {pivots} search pivot(s) — "
+                    "computed here, nothing run"
+                ),
+            )
+            for item in info[:80]:
+                res["info"].append(item)
+                job.emit("info", tool=tool_id, qtype=res.get("qtype"), item=item)
+            for item in found:
+                res["found"].append(item)
+                job.emit("found", tool=tool_id, qtype=res.get("qtype"), item=item)
+            res["status"] = "done"
             return
         cmd, cwd = spec["build"](res["qvalue"], job.options)
         exe = resolve_exe(cmd[0])

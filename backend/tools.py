@@ -10,8 +10,10 @@ from __future__ import annotations
 
 import os
 import re
+import importlib.util
 import shutil
 import sys
+import urllib.parse
 from pathlib import Path
 from typing import Callable, Optional
 
@@ -19,7 +21,7 @@ BASE_DIR = Path(__file__).resolve().parent
 VENV_BIN = BASE_DIR / ".venv" / "bin"  # NB: do NOT use sys.executable.resolve()
 # (venv python is a symlink to system python; resolving it loses the venv bin dir)
 PROJECT_DIR = BASE_DIR.parent
-BIN_DIR = BASE_DIR / "bin"  # local binaries (phoneinfoga)
+BIN_DIR = BASE_DIR / "bin"  # local binaries (none in use — phoneinfoga, the last one, is retired)
 PUBLIC_REPOS = PROJECT_DIR.parent / "public_repos"  # cloned catalog (searchphone)
 
 ANSI_RE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
@@ -200,6 +202,130 @@ def _maigret(value: str, opts: dict):
     return cmd, None
 
 
+# --- phone facts (this repository's own code) -------------------------------
+# What the hub answers for a phone number. The facts come from libphonenumbers'
+# data (`phonenumbers`, pure Python, pinned in requirements.txt — nothing is
+# fetched); the pivots are the search-engine queries an analyst would otherwise
+# type by hand. Until 2026-12-20 a phoneinfoga binary answered instead: a
+# prebuilt executable downloaded from a GitHub release, which nothing here
+# builds and so nothing here can vouch for (see TOOLS["phoneinfoga"]).
+
+GOOGLE_SEARCH = "https://www.google.com/search?q="
+
+_DOCK_TYPES = " | ".join(
+    f"ext:{e}" for e in ("doc", "docx", "odt", "pdf", "rtf", "sxw", "psw", "ppt", "pptx", "pps", "csv", "txt", "xls")
+)
+
+
+def _dork(query: str) -> dict:
+    return {"key": "search pivot", "url": GOOGLE_SEARCH + urllib.parse.quote_plus(query)}
+
+
+def phone_dorks(nat: str, e164: str, local: str, spaced: str) -> list[dict]:
+    """Google dorks over the ways a number gets written: as dialled from
+    abroad (no plus sign), in E.164, as a local number, and spaced the way
+    the country writes it. Where a number is a social profile, a pastebin
+    paste, a leaked document or a page of an SMS-receiving site, one of these
+    finds it."""
+    every_form = f'intext:"{nat}" | intext:"{e164}" | intext:"{local}"'
+    local_forms = f'intext:"{nat}" | intext:"{local}"'
+    social = ("facebook.com", "twitter.com", "linkedin.com", "instagram.com", "vk.com")
+    sms_receivers = (
+        "receive-sms-now.com", "smslisten.com", "smsnumbersonline.com", "freesmscode.com",
+        "catchsms.com", "smstibo.com", "smsreceiving.com", "getfreesmsnumber.com",
+        "sellaite.com", "receive-sms-online.info", "receivesmsonline.com", "receive-a-sms.com",
+        "sms-receive.net", "receivefreesms.com", "receive-sms.com", "receivetxt.com",
+        "freephonenum.com", "freesmsverification.com", "receive-sms-online.com", "smslive.co",
+    )
+    callers = [
+        f'site:whosenumber.info intext:"{e164}" intitle:"who called"',
+        f'intitle:"Phone Fraud" {every_form}',
+        f'site:findwhocallsme.com intext:"{e164}" | intext:"{nat}"',
+        f'site:yellowpages.ca intext:"{e164}"',
+        f'site:phonenumbers.ie intext:"{e164}"',
+        f'site:who-calledme.com intext:"{e164}"',
+        f'site:usphonesearch.net intext:"{local}"',
+        f'site:whocalled.us inurl:"{local}"',
+        f'site:quinumero.info intext:"{local}" | intext:"{nat}"',
+        f'site:uk.popularphotolook.com inurl:"{local}"',
+        f'site:numinfo.net {every_form}',
+        f'site:sync.me {every_form}',
+        f'site:whocallsyou.de intext:"{local}"',
+        f'site:pastebin.com {every_form}',
+        f'site:whycall.me {every_form}',
+        f'site:locatefamily.com {every_form}',
+        f'site:spytox.com intext:"{local}"',
+        f'{every_form} | intext:"{spaced}"',
+        f'({_DOCK_TYPES}) {every_form}',
+    ]
+    queries = (
+        [f"site:{s} {every_form}" for s in social]
+        + [f'site:hs3x.com intext:"{nat}"']
+        + [f"site:{s} {local_forms}" for s in sms_receivers]
+        + callers
+    )
+    return [_dork(q) for q in queries]
+
+
+def phone_facts(value: str, opts: dict | None = None) -> tuple[list[dict], list[dict]]:
+    """([], facts + search pivots) for one number. It matches nothing itself —
+    every fact is read off the digits, none says who holds the number.
+    Raises ValueError when the number cannot be read; the job records that."""
+    import phonenumbers as pn
+    from phonenumbers import carrier, geocoder, timezone
+
+    try:
+        n = pn.parse(value, None)
+    except pn.NumberParseException as exc:
+        raise ValueError(f"cannot read {value!r} as a phone number: {exc}") from exc
+    local = pn.format_number(n, pn.PhoneNumberFormat.NATIONAL)
+    raw_local = re.sub(r"\D", "", local)
+    e164 = pn.format_number(n, pn.PhoneNumberFormat.E164)
+    region = pn.region_code_for_number(n) or ""
+    assigned = carrier.name_for_number(n, "en")
+    t = pn.PhoneNumberType
+    line_types = {
+        t.MOBILE: "mobile",
+        t.FIXED_LINE: "fixed line",
+        t.FIXED_LINE_OR_MOBILE: "fixed line or mobile",
+        t.VOIP: "VoIP",
+        t.PERSONAL_NUMBER: "personal number",
+        t.PAGER: "pager",
+        t.UAN: "universal access number",
+        t.VOICEMAIL: "voicemail",
+        t.SHARED_COST: "shared cost",
+        t.PREMIUM_RATE: "premium rate",
+        t.TOLL_FREE: "toll free",
+    }
+    facts = [
+        (
+            "Valid",
+            "yes" if pn.is_valid_number(n) else "no — not a well-formed number for its country code",
+        ),
+        ("Raw local", raw_local),
+        ("Local", local),
+        ("E164", e164),
+        ("International", pn.format_number(n, pn.PhoneNumberFormat.INTERNATIONAL)),
+        ("Country code", f"+{n.country_code}"),
+        ("Country", region),
+        # the range a prefix was assigned to — a ported number keeps its digits
+        (
+            "Carrier",
+            assigned
+            and f"{assigned} — the range this prefix was assigned to, not necessarily its carrier today",
+        ),
+        ("Line type", line_types.get(pn.number_type(n), "unknown")),
+        # a landline's exchange says where it is; for a mobile this is the country
+        ("Area", geocoder.description_for_number(n, "en")),
+        ("Timezone", ", ".join(timezone.time_zones_for_number(n))),
+    ]
+    country_name = geocoder.country_name_for_number(n, "en")
+    facts = [(k, v) for k, v in facts if v and not (k == "Area" and v == country_name)]
+    facts = [(k, v) for k, v in facts if v != "Etc/Unknown"]  # no region → no zone
+    info = [{"key": k, "value": v} for k, v in facts]
+    return [], info + phone_dorks(e164[1:], e164, raw_local, local)
+
+
 def _phoneinfoga(value: str, opts: dict):
     return ["phoneinfoga", "scan", "-n", value], None
 
@@ -252,14 +378,33 @@ TOOLS: dict[str, dict] = {
         "build": _maigret,
         "parse": parse_plus_line,
     },
+    "phone": {
+        "name": "Phone facts",
+        "kind": "phone",
+        "description": "What a phone number says about itself — formats, country, line type, the carrier its range was assigned to, the area of a landline — plus Google-dork search pivots. Computed here: nothing is downloaded or run.",
+        "hint": ".venv/bin/pip install phonenumbers",
+        "native": phone_facts,
+        # in-process tool — "installed" is the one library it reads being importable
+        "enabled_check": lambda: _importable("phonenumbers"),
+    },
     "phoneinfoga": {
         "name": "PhoneInfoga",
         "kind": "phone",
-        "description": "Phone number intelligence: number formats, country, carrier, reputation + Google-dork search pivots.",
-        "hint": "scripts/setup.sh downloads the release binary into backend/bin/",
+        "description": "Phone number intelligence (third-party Go binary).",
+        "hint": "retired — the hub's own phone tool answers instead",
         "build": _phoneinfoga,
         "parse": None,  # no link 'found' items — structured info via parse_info
         "parse_info": parse_phoneinfoga_info,
+        # Not run unless OSINT_ENABLE_PHONEINFOGA=1 (jobs._run_tool). It was a
+        # prebuilt executable from a GitHub release (2024-02) that
+        # scripts/setup.sh used to download into backend/bin/ — nothing in this
+        # repository builds it, so nothing here can say what it is. Read as
+        # text (2026-12-20), it embeds a web UI that reports to
+        # analytics.crvx.fr and calls ip2c.org; whether the CLI does neither
+        # cannot be shown. Its scan returned number formats, the country and
+        # 45 Google dorks — `phone` derives the same, from this repository.
+        "retired": "a prebuilt binary nothing here builds, so nothing here can vouch for; the hub's own phone tool answers instead",
+        "instead": "phone",
     },
     "holehe": {
         "name": "Holehe",
@@ -312,6 +457,23 @@ TOOLS: dict[str, dict] = {
 }
 
 
+def _importable(module: str) -> bool:
+    try:
+        return importlib.util.find_spec(module) is not None
+    except (ImportError, ValueError):
+        return False
+
+
+def resolve_tool(tool_id: str) -> str:
+    """A retired tool that names a successor is answered by the successor —
+    a caller built before the retirement keeps getting results, and never the
+    old tool's. Opted back in (OSINT_ENABLE_<TOOL>=1) its own entry applies."""
+    spec = TOOLS.get(tool_id)
+    if spec and spec.get("instead") and os.environ.get(f"OSINT_ENABLE_{tool_id.upper()}") != "1":
+        return spec["instead"]
+    return tool_id
+
+
 def tool_status() -> list[dict]:
     out = []
     for tid, spec in TOOLS.items():
@@ -331,6 +493,11 @@ def tool_status() -> list[dict]:
             # an installed tool that is not run must not be offered as available
             row["retired"] = retired
             row["hint"] = f"retired — not run; set OSINT_ENABLE_{tid.upper()}=1 to run it anyway"
+            if spec.get("instead"):
+                row["hint"] = (
+                    f"retired — not run; `{spec['instead']}` answers instead "
+                    f"(set OSINT_ENABLE_{tid.upper()}=1 to run it anyway)"
+                )
         out.append(row)
     return out
 

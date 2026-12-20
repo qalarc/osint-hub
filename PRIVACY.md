@@ -1,13 +1,14 @@
 # Privacy & Use Notice — OSINT Hub (osint.qalarc.com)
 
-_Owner: qalarc · Contact: team@qalarc.com · Last updated: 2026-09-07_
+_Owner: qalarc · Contact: team@qalarc.com · Last updated: 2026-12-20_
 
 ## What this service does
 
 OSINT Hub checks identifiers you enter (a username, phone number, or email address) against
 publicly accessible web pages and platform profiles, and shows which platforms appear to have
 an account matching that identifier. It is a lookup convenience layer over open-source tools
-(sherlock, maigret, phoneinfoga, holehe, ignorant — and a Cloudflare-native "lite" checker).
+(sherlock, maigret, holehe), the hub's own phone-number and search-pivot code, and a
+Cloudflare-native "lite" checker.
 
 ## What is processed
 
@@ -34,7 +35,7 @@ about a person.
 If information about you appears via this service, you can ask us to confirm what (if anything)
 was stored (in lite mode: nothing) and to update this notice: **team@qalarc.com**. The profiles
 we surface are public web pages controlled by their platforms — removal requests belong with
-those platforms. We respond to access/errection requests consistent with the Australian Privacy
+those platforms. We respond to access/erasure requests consistent with the Australian Privacy
 Act, GDPR and CCPA where applicable.
 
 ## Acceptable use

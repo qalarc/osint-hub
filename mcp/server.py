@@ -3,7 +3,7 @@
 
 Auto-resolves which hub to talk to:
   1. $OSINT_HUB_URL (explicit override)
-  2. local full backend  http://127.0.0.1:8799   (sherlock/maigret/phoneinfoga/holehe/revimg)
+  2. local full backend  http://127.0.0.1:8799   (sherlock/maigret/phone/holehe/revimg)
   3. live lite engine    https://osint.qalarc.com (edge username checks + phone pivots)
 
 Tools:
@@ -69,7 +69,7 @@ DATING_DOMAINS = {
     "eharmony.com",
 }
 
-_ALL_TOOLS = ["sherlock", "maigret", "phoneinfoga", "holehe", "revimg"]  # ignorant: retired in the hub
+_ALL_TOOLS = ["sherlock", "maigret", "phone", "holehe", "revimg"]  # phoneinfoga, ignorant: retired in the hub
 _cache: dict = {"base": None, "mode": None}
 
 
@@ -343,7 +343,7 @@ def osint_case(
     max_wait: float = 180.0,
 ) -> dict:
     """Full case scan — any mix of username, phone, email, image URL.
-    Full backend: sherlock+maigret (accounts), phoneinfoga (phone facts),
+    Full backend: sherlock+maigret (accounts), phone (number facts),
     holehe (email registrations), revimg (pages where the image appears).
     Lite mode: username checks + phone pivots only."""
     return _lite_or_full_case(username, phone, email, image_url, max_wait)
