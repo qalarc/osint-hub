@@ -137,7 +137,8 @@ def scan(
         value = _validate_single(req.type, req.value)
         kinds_present = {req.type}
 
-    valid = [t for t in dict.fromkeys(req.tools) if t in tools.TOOLS]
+    valid = list(dict.fromkeys(tools.resolve_tool(t) for t in req.tools))
+    valid = [t for t in valid if t in tools.TOOLS]
     valid = [t for t in valid if tools.TOOLS[t]["kind"] in kinds_present]
     if not valid:
         raise HTTPException(

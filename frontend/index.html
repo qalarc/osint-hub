@@ -595,7 +595,7 @@ select{appearance:none;background-image:none}
 .rank-empty{font:400 12.5px/1.5 var(--sans);color:var(--muted);margin:0}
 .rank-note{font:400 12px/1.5 var(--sans);color:var(--muted);margin:0 0 12px;padding:8px 12px;border-left:2px solid var(--maroon);background:rgba(217,74,61,.05)}
 
-/* dossier fact table (phoneinfoga info, non-pivot rows) */
+/* dossier fact table (phone facts, non-pivot rows) */
 .facts{border:1px solid var(--line);border-radius:8px;overflow:hidden}
 .facts-cap{
   font:400 9.5px/1 var(--mono);letter-spacing:.22em;text-transform:uppercase;
@@ -981,8 +981,9 @@ dialog::backdrop{background:rgba(10,6,8,.62);-webkit-backdrop-filter:blur(3px);b
               <tbody>
                 <tr><td><b>Sherlock</b></td><td class="m">username</td><td>Hunts a username across 400+ social sites.</td><td class="m">sherlock-project/sherlock</td></tr>
                 <tr><td><b>Maigret</b></td><td class="m">username</td><td>Checks 3000+ sites including dating platforms. Powers the Dating sheet.</td><td class="m">soxoj/maigret</td></tr>
-                <tr><td><b>PhoneInfoga</b></td><td class="m">phone</td><td>Number intelligence — formats, country, carrier, reputation plus Google-dork search pivots.</td><td class="m">sundowndev/phoneinfoga</td></tr>
-                <tr><td><b>Ignorant</b></td><td class="m">phone</td><td>Checks whether a phone number is registered on platforms (Snapchat, Instagram…).</td><td class="m">megadose/ignorant</td></tr>
+                <tr><td><b>Phone facts</b></td><td class="m">phone</td><td>The hub's own code — number formats, country, line type, the carrier range a prefix was assigned to, plus Google-dork search pivots. Computed in-process; nothing is downloaded or run.</td><td class="m">this repository</td></tr>
+                <tr><td><b>PhoneInfoga</b></td><td class="m">phone</td><td>Retired — a prebuilt binary this repository does not build, so cannot vouch for. <b>Phone facts</b> answers in its place.</td><td class="m">sundowndev/phoneinfoga</td></tr>
+                <tr><td><b>Ignorant</b></td><td class="m">phone</td><td>Retired — not run. It reported every number as registered on Instagram.</td><td class="m">megadose/ignorant</td></tr>
                 <tr><td><b>SearchPhone</b></td><td class="m">phone</td><td>Multi-API phone OSINT (Google/GitHub/Reddit/DDG + Hudson Rock) with report generation.</td><td class="m">HackUnderway/SearchPhone</td></tr>
                 <tr><td><b>Holehe</b></td><td class="m">email</td><td>Checks if an email is registered on 120+ platforms via password-reset flows.</td><td class="m">megadose/holehe</td></tr>
               </tbody>
@@ -1000,7 +1001,7 @@ dialog::backdrop{background:rgba(10,6,8,.62);-webkit-backdrop-filter:blur(3px);b
           <ul class="defs">
             <li><span class="term">Frontend</span>Any static host — e.g. Cloudflare Pages. It is one file with no server-side requirements.</li>
             <li><span class="term">Backend</span>Any host with the scanner CLIs installed (see Tooling sheet for install hints). API base is configurable at runtime, so frontend and backend can live on different origins.</li>
-            <li><span class="term">Lite vs full</span>LITE CLOUD MODE — Cloudflare Pages Function (<span class="mono">functions/api/[[path]].js</span>): edge username checks (~40 platforms) + instant phone pivots; no server needed. FULL MODE — FastAPI backend: maigret 3000+ sites, holehe email checks, phoneinfoga carrier intel, ignorant phone registrations.</li>
+            <li><span class="term">Lite vs full</span>LITE CLOUD MODE — Cloudflare Pages Function (<span class="mono">functions/api/[[path]].js</span>): edge username checks (~40 platforms) + instant phone pivots; no server needed. FULL MODE — FastAPI backend: maigret 3000+ sites, holehe email checks, phone number facts + search pivots.</li>
           </ul>
         </div>
       </section>
@@ -2559,7 +2560,7 @@ function buildToolCard(r) {
   const note = datingFilterNote(found.length, visible.length);
   if (note) body.appendChild(el('p', 'tr-note', note));
 
-  /* dossier facts (phoneinfoga info, non-pivot rows) */
+  /* dossier facts (phone facts, non-pivot rows) */
   const facts = infoFacts(r);
   if (facts.length) {
     const box = el('div', 'facts');

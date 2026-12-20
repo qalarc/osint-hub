@@ -4,8 +4,8 @@
 
    WHY THIS EXISTS
    ---------------
-   The full engine is a FastAPI backend running maigret / holehe / phoneinfoga
-   as local subprocesses — impossible on Pages. This Function provides a
+   The full engine is a FastAPI backend running maigret / holehe / revimg as
+   local subprocesses and deriving phone facts in-process — impossible on Pages. This Function provides a
    zero-server subset ("lite") so the deployed static frontend stays useful:
 
      GET  /api/health      → lite health marker (mode:"lite")
@@ -435,6 +435,6 @@ export async function onRequest(context) {
   /* everything else — /api/scan, /api/jobs/*, wrong methods, bare /api —
      the full engine simply is not here. */
   return json(501, {
-    error: 'full engine not available in lite mode — run the FastAPI backend for maigret/holehe/phoneinfoga'
+    error: 'full engine not available in lite mode — run the FastAPI backend for maigret/holehe/phone facts/revimg'
   });
 }
