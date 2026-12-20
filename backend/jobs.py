@@ -290,6 +290,19 @@ class JobsManager:
         spec = TOOLS.get(tool_id)
         if spec is None:
             raise ValueError(f"unknown tool {tool_id}")
+        retired = spec.get("retired")
+        if retired and os.environ.get(f"OSINT_ENABLE_{tool_id.upper()}") != "1":
+            # not run, and shown as not run — a retired tool must not read as a
+            # clean "done", nor be trusted because it is installed
+            res["status"] = "error"
+            res["error"] = f"not run — {tool_id} is retired: {retired}"
+            job.emit(
+                "log",
+                tool=tool_id,
+                qtype=res.get("qtype"),
+                line=f"[hub] {tool_id} not run (retired): {retired}",
+            )
+            return
         cmd, cwd = spec["build"](res["qvalue"], job.options)
         exe = resolve_exe(cmd[0])
         if exe is None:

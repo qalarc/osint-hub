@@ -10,7 +10,8 @@ best-effort, and how to configure each.
 - Flow: `POST /api/scan {type:"multi", value, tools, options:{}}` → 202
   `{job_id}` → poll `GET /api/jobs/{id}` → ingest `results[].found[]` /
   `results[].info[]`. Tools per scan kind: username→sherlock+maigret,
-  phone→phoneinfoga+ignorant, email→holehe, image→revimg.
+  phone→phoneinfoga (`ignorant` is retired in the hub: it reported every number as
+  registered on Instagram), email→holehe, image→revimg.
 - Ingest: entity per hit (dedup via normalized key), relation `uses` from the
   scanned entity, evidence per hit with tool+URL provenance.
 
@@ -105,11 +106,14 @@ best-effort, and how to configure each.
   (0–100), `identity_verdict` and the `identity_signals` behind it. The UI
   folds candidates identity has not vouched for (score < 70) into ▾ boxes.
 - **How identity is scored** (a heuristic, 0–100, the signals are on every
-  handle): supplied by the analyst +55 · found by name search +45 · a profile
-  that publishes the subject's name +30 · the handle *is* the name +20
-  (contains it +15, one name token +6) · bare first/last name −20 · platforms
-  that light up for most candidates −25 (softened to −10 when the handle is
-  the name itself and publishes it). ≥70 likely-match, 40–69 possible-match,
+  handle): supplied by the analyst +55 · linked from a profile of the subject
+  +45 (−45 when that profile shows someone else's name) · found by name search
+  +45 · a profile that publishes the subject's name +30 · the handle *is* the
+  name +20 (contains it +15, one name token +6) · bare first/last name −20 ·
+  the name plus another word ("brendaneich-sudo") −35 · platforms that light
+  up for most candidates −25 — only −10 once a profile of the handle shows the
+  name, and not at all for a name-search hit confirmed that way · a profile
+  showing another person's name −45. ≥70 likely-match, 40–69 possible-match,
   below noise. A display name is public text, not proof: "likely" means *this
   account publishes the subject's name* — confirm before acting on it.
 - **GitHub quota.** Name discovery and profile reads use the key-less GitHub
