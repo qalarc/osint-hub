@@ -42,7 +42,7 @@ pub struct HubResult {
     pub tool: String,
     pub status: String,
     pub found: Vec<(String, String)>, // (site, url)
-    pub info: Vec<(String, String)>,  // key facts + search pivots (phoneinfoga)
+    pub info: Vec<(String, String)>,  // key facts + search pivots (the hub's phone tool)
     pub error: Option<String>,
 }
 
@@ -154,10 +154,11 @@ fn etype_for_qtype(qtype: &str) -> Option<EType> {
 fn tools_for(kind: &str, fast: bool) -> &'static [&'static str] {
     match kind {
         "email" => &["holehe"],
-        // phoneinfoga only: `ignorant` counted every number as "registered on
-        // Instagram" (any reply but "No users found") and its other checks no
-        // longer answer — the hub has retired it
-        "phone" => &["phoneinfoga"],
+        // the hub's own `phone` only. `ignorant` counted every number as
+        // "registered on Instagram" (any reply but "No users found") and
+        // `phoneinfoga` was a prebuilt binary nobody here builds — both are
+        // retired in the hub
+        "phone" => &["phone"],
         "image" => &["revimg"],
         _ if fast => &["sherlock"],
         _ => &["sherlock", "maigret"],
@@ -995,7 +996,7 @@ fn ingest_phone(
         registrations.extend(prev.iter().filter_map(|x| x.as_str().map(String::from)));
     }
     let mut data = phone.data.clone();
-    // phoneinfoga: key facts ("Carrier: …") + search-pivot links ("URL: https://…")
+    // the hub's phone tool: key facts ("Carrier: …") + search-pivot links (https://…)
     for r in results {
         for (key, val) in &r.info {
             if val.starts_with("http") {

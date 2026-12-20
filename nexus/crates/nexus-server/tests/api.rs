@@ -717,7 +717,7 @@ async fn t18_phone_facts_ingest_by_key() {
     let id = case["case"]["id"].as_str().unwrap().to_string();
     let snapshot = json!({
         "id": "j_p", "status": "done",
-        "results": [{"qtype": "phone", "qvalue": "+61400000001", "tool": "phoneinfoga", "status": "done", "found": [],
+        "results": [{"qtype": "phone", "qvalue": "+61400000001", "tool": "phone", "status": "done", "found": [],
             "info": [{"key": "Country", "value": "AU"}, {"key": "Carrier", "value": "Telstra"},
                      {"key": "search pivot", "url": "https://www.google.com/search?q=%2261400000001%22"}]}]
     });

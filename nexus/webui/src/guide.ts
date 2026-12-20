@@ -22,9 +22,9 @@ Two layers, one pipeline:
 - **The OSINT hub** (root app, port 8799) finds raw footprint. Give it a
   username, phone number, email address or image URL and it fans out through
   the toolchain — \`sherlock\` + \`maigret\` sweep a username across social
-  platforms, \`phoneinfoga\` + \`ignorant\` produce phone intel and
-  registration checks, \`holehe\` finds where an email is registered, and
-  \`revimg\` discovers pages where an image appears.
+  platforms, \`phone\` (the hub's own code) reads what a number says about
+  itself and lists search pivots, \`holehe\` finds where an email is
+  registered, and \`revimg\` discovers pages where an image appears.
 - **NEXUS** (this workbench, port 8801) turns those findings into an evidence
   graph. Every hit becomes an entity; entities get typed relations; every
   claim carries provenance — which tool produced it, and the URL it came
@@ -78,7 +78,7 @@ offered. Degradation is graceful by design.
 
 | connector | what it does | needs |
 | --- | --- | --- |
-| hub | username / phone / email / image scans via the qalarc OSINT hub (sherlock, maigret, phoneinfoga, ignorant, holehe, revimg) | hub_url, optional hub_token |
+| hub | username / phone / email / image scans via the qalarc OSINT hub (sherlock, maigret, phone, holehe, revimg) | hub_url, optional hub_token |
 | flowsint | subdomain, WHOIS, ASN, breach and crypto enrichers | flowsint_url pointing at a running flowsint instance |
 | openplanter | recursive AI agent deep-dives seeded from a node | openplanter-agent binary on PATH |
 | archon | canon / RAG grounding — evidence push, cited answers | archon_url |

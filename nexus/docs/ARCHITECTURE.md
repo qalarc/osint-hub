@@ -44,7 +44,7 @@
 
 1. **Intake** — case + seed entities (manual, MCP, or `hub_scan`).
 2. **Collect** — connector tasks fan out: hub scanners (sherlock/maigret/
-   phoneinfoga/ignorant/holehe/revimg via the qalarc hub job API), flowsint
+   phone/holehe/revimg via the qalarc hub job API), flowsint
    enrichers (subdomains, WHOIS, ASN, breaches, crypto), OpenPlanter
    recursive agent research (workspace artifacts → documents → candidate
    entities), archon canon grounding.

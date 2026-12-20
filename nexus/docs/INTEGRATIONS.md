@@ -10,8 +10,9 @@ best-effort, and how to configure each.
 - Flow: `POST /api/scan {type:"multi", value, tools, options:{}}` → 202
   `{job_id}` → poll `GET /api/jobs/{id}` → ingest `results[].found[]` /
   `results[].info[]`. Tools per scan kind: username→sherlock+maigret,
-  phone→phoneinfoga (`ignorant` is retired in the hub: it reported every number as
-  registered on Instagram), email→holehe, image→revimg. E-mail scans pass
+  phone→phone (the hub's own number facts + search pivots — `phoneinfoga`, a
+  prebuilt binary, and `ignorant`, which reported every number as registered on
+  Instagram, are retired in the hub), email→holehe, image→revimg. E-mail scans pass
   `options:{quiet:true}`: the hub drops the five holehe checks that can reach the
   address's owner (password-recovery requests: Adobe, mail.ru, OK.ru, Samsung; and
   Discord's, a real sign-up attempt). NEXUS never notifies a subject.
