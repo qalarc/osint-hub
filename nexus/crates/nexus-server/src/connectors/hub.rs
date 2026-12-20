@@ -196,7 +196,10 @@ async fn post_scan(
     let tools = tools_for(kind, fast);
     let body = match kind {
         "image" => json!({"type": "image", "value": value, "tools": tools, "options": {}}),
-        k @ ("username" | "phone" | "email") => {
+        // e-mail checks run quiet: no password-recovery requests, no sign-up
+        // attempts — nothing that can tell the address's owner they were checked
+        "email" => json!({"type": "multi", "value": {"email": value}, "tools": tools, "options": {"quiet": true}}),
+        k @ ("username" | "phone") => {
             json!({"type": "multi", "value": {k: value}, "tools": tools, "options": {}})
         }
         other => {
@@ -638,6 +641,23 @@ pub fn ingest_job(
                 log(&format!("hub {}/{} error: {}", r.tool, r.qtype, truncate(err, 120)));
             }
         }
+        // a scan that ran and found nothing is a result: stamp the subject, so
+        // "checked, nothing found" is never read as "never checked"
+        if let Some(t) = target.filter(|_| job.results.iter().any(|r| r.status == "done")) {
+            if matches!(t.etype.as_str(), "email" | "phone" | "image") {
+                let mut data = t.data.clone();
+                if let Some(o) = data.as_object_mut() {
+                    o.insert("scanned_at".into(), json!(nexus_core::now_iso()));
+                    o.insert("scan_job".into(), json!(job.id));
+                    if t.etype.as_str() == "image" {
+                        o.insert("pages".into(), json!(0));
+                    }
+                }
+                let _ = store.update_entity(&t.id, nexus_core::EntityPatch {
+                    label: None, data: Some(data), pinned: None, confidence: None,
+                });
+            }
+        }
         return Ok(("hub returned nothing for this subject".into(), counts));
     }
 
@@ -934,15 +954,22 @@ fn ingest_email(
             }
         }
     }
-    if !registrations.is_empty() {
-        let mut data = email.data.clone();
-        if let Some(obj) = data.as_object_mut() {
+    // stamp the address: an exposure read must tell "checked, nothing found"
+    // from "never checked"
+    let ran = results.iter().any(|r| r.status == "done");
+    let mut data = email.data.clone();
+    if let Some(obj) = data.as_object_mut() {
+        if !registrations.is_empty() {
             obj.insert("registrations".into(), json!(registrations));
         }
-        let _ = store.update_entity(&email.id, nexus_core::EntityPatch {
-            label: None, data: Some(data), pinned: None, confidence: None,
-        });
+        if ran {
+            obj.insert("scanned_at".into(), json!(nexus_core::now_iso()));
+            obj.insert("scan_job".into(), json!(job.id));
+        }
     }
+    let _ = store.update_entity(&email.id, nexus_core::EntityPatch {
+        label: None, data: Some(data), pinned: None, confidence: None,
+    });
     let _ = results;
     let n = registrations.len();
     let mut summary = format!("{n} registration{}", if n == 1 { "" } else { "s" });
@@ -1074,5 +1101,14 @@ fn ingest_image(
             pages += 1;
         }
     }
+    let mut data = image.data.clone();
+    if let Some(obj) = data.as_object_mut() {
+        obj.insert("scanned_at".into(), json!(nexus_core::now_iso()));
+        obj.insert("pages".into(), json!(pages));
+        obj.insert("scan_job".into(), json!(job.id));
+    }
+    let _ = store.update_entity(&image.id, nexus_core::EntityPatch {
+        label: None, data: Some(data), pinned: None, confidence: None,
+    });
     Ok(format!("{pages} page{} hosting this image", if pages == 1 { "" } else { "s" }))
 }

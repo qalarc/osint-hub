@@ -275,6 +275,50 @@ export interface CoverageReport {
 }
 
 // ---- monitors (diff watch) --------------------------------------------------
+export interface ExposureClass {
+  id: string;
+  name: string;
+  question: string;
+  weight: number;
+  outcome: 'exposed' | 'clear' | 'not_checked';
+  score: number | null;
+  summary: string;
+  needs: string | null;
+}
+
+export interface ExposureFinding {
+  id: string;
+  class: string;
+  severity: 'critical' | 'high' | 'medium' | 'low';
+  title: string;
+  detail: string;
+  remediation: string;
+  evidence: { title: string | null; url: string }[];
+  confidence: number;
+  provenance: string;
+}
+
+export interface ExposureChainStep {
+  kind: 'name' | 'account' | 'website' | 'email' | 'phone';
+  label: string;
+  url?: string;
+  how?: string;
+}
+
+/** GET /api/cases/{id}/exposure — what a stranger can learn about a person. */
+export interface ExposureReport {
+  person: { id: string; name: string };
+  generated_at: string;
+  score: number | null;
+  label: string | null;
+  examined: number;
+  classes: ExposureClass[];
+  findings: ExposureFinding[];
+  chain: ExposureChainStep[];
+  gaps: { class: string; name: string; needs: string | null }[];
+  note: string;
+}
+
 export interface Monitor {
   id: string;
   case_id: string;
@@ -516,6 +560,17 @@ export const api = {
   /** GET /api/cases/{id}/coverage/{entity_id} — per-platform checked/hit matrix. */
   coverage(caseId: string, entityId: string): Promise<CoverageReport> {
     return request<CoverageReport>(`/cases/${enc(caseId)}/coverage/${enc(entityId)}`);
+  },
+
+  // ---- exposure assessment ------------------------------------------------
+  /** GET /api/cases/{id}/exposure?person= — findings, class ledger, the chain. */
+  exposure(caseId: string, personId?: string): Promise<ExposureReport> {
+    const q = personId ? `?person=${enc(personId)}` : '';
+    return request<ExposureReport>(`/cases/${enc(caseId)}/exposure${q}`);
+  },
+  exposureMd(caseId: string, personId?: string): Promise<string> {
+    const q = personId ? `?person=${enc(personId)}` : '';
+    return requestText(`/cases/${enc(caseId)}/exposure.md${q}`);
   },
 
   // ---- monitors (diff watch) ----------------------------------------------

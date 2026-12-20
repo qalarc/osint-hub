@@ -1726,6 +1726,48 @@ async fn dossier_csv(
         .into_response())
 }
 
+/// The exposure report of one person in a case — the case's only person when
+/// none is named.
+fn exposure_of(state: &AppState, case_id: &str, person: Option<&str>) -> Result<Value, String> {
+    let g = nexus_core::load_graph(&state.store, case_id).map_err(|e| e.to_string())?;
+    let person_id = match person.filter(|p| !p.is_empty()) {
+        Some(p) => p.to_string(),
+        None => {
+            let people: Vec<&nexus_core::Entity> = g.nodes.iter().filter(|n| n.etype.as_str() == "person").collect();
+            match people.len() {
+                0 => return Err("the case has no person yet — add one with ◆ intake".into()),
+                1 => people[0].id.clone(),
+                n => return Err(format!("the case has {n} people — say which: ?person=<entity id>")),
+            }
+        }
+    };
+    crate::connectors::exposure::assess(&state.store, case_id, &person_id)
+}
+
+/// GET /api/cases/{id}/exposure?person= — what a stranger can learn about a
+/// person: findings with severity, evidence and fix; every class marked
+/// examined / clear / not examined. Unexamined is never clean.
+async fn case_exposure(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<String>,
+    axum::extract::Query(q): axum::extract::Query<std::collections::HashMap<String, String>>,
+) -> ApiResult<Json<Value>> {
+    require_case(&state, &id)?;
+    let report = exposure_of(&state, &id, q.get("person").map(String::as_str)).map_err(ApiError::Invalid)?;
+    Ok(Json(report))
+}
+
+/// GET /api/cases/{id}/exposure.md?person= — the same report as a document.
+async fn case_exposure_md(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<String>,
+    axum::extract::Query(q): axum::extract::Query<std::collections::HashMap<String, String>>,
+) -> ApiResult<Response> {
+    require_case(&state, &id)?;
+    let report = exposure_of(&state, &id, q.get("person").map(String::as_str)).map_err(ApiError::Invalid)?;
+    Ok(md_response(crate::connectors::exposure::markdown(&report)))
+}
+
 /// GET /api/cases/{id}/identity/{person_id} — ranked candidate handles.
 async fn person_identity(
     State(state): State<Arc<AppState>>,
@@ -1824,6 +1866,8 @@ pub fn router(state: Arc<AppState>) -> Router {
 .route("/cases/:id/suggestions/:entity_id", get(entity_suggestions))
         .route("/cases/:id/coverage/:entity_id", get(entity_coverage))
         .route("/cases/:id/identity/:entity_id", get(person_identity))
+        .route("/cases/:id/exposure", get(case_exposure))
+        .route("/cases/:id/exposure.md", get(case_exposure_md))
         .route("/cases/:id/monitors", get(list_monitors).post(create_monitor))
         .route("/monitors/:id", delete(delete_monitor))
         .route("/cases/:id/batch", post(batch_intake))

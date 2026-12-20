@@ -17,15 +17,16 @@ import { EventLineStream } from './sse';
 import { StatsPane } from './stats';
 import { AnalysisPane, StoryPane, TimelinePane } from './tabs';
 import { CoveragePane } from './coverage';
+import { ExposurePane } from './exposure';
 import { maybeShowWalkthrough, openWalkthrough } from './walkthrough';
 import type { BusEvent, Case, CaseGraph, NexusSettings, Task } from './types';
 
-type TabName = 'graph' | 'timeline' | 'analysis' | 'coverage' | 'story' | 'guide' | 'stats';
+type TabName = 'graph' | 'timeline' | 'analysis' | 'coverage' | 'exposure' | 'story' | 'guide' | 'stats';
 type TabLight = 'green' | 'yellow' | 'gray' | 'red';
 type ColdKind = 'intake' | 'investigate' | 'person_sweep' | 'hub_scan' | 'openplanter_research' | 'story';
 
 const TAB_LABELS: Record<TabName, string> = {
-  graph: 'graph', timeline: 'timeline', analysis: 'analysis', coverage: 'coverage',
+  graph: 'graph', timeline: 'timeline', analysis: 'analysis', coverage: 'coverage', exposure: 'exposure',
   story: 'story', guide: 'guide', stats: 'Stats',
 };
 
@@ -68,7 +69,7 @@ function main(): void {
 
   const tabsEl = new Map<TabName, HTMLElement>();
   const tabBar = h('nav', { class: 'tabs', role: 'tablist' });
-  for (const t of ['graph', 'timeline', 'analysis', 'coverage', 'story', 'guide', 'stats'] as const) {
+  for (const t of ['graph', 'timeline', 'analysis', 'coverage', 'exposure', 'story', 'guide', 'stats'] as const) {
     const b = h('button', {
       class: 'tab', role: 'tab', type: 'button', dataset: { tab: t },
       onclick: () => setTab(t),
@@ -371,7 +372,9 @@ function main(): void {
     taskStarted: (t) => consolePane.noteCreated(t),
   });
 
-  center.append(timeline.el, analysis.el, coverage.el, story.el, guide.el, stats.el);
+  const exposure = new ExposurePane({ caseId: () => state.caseId, entities: () => graph.entities() });
+
+  center.append(timeline.el, analysis.el, coverage.el, exposure.el, story.el, guide.el, stats.el);
   frame.append(rail.el, center, inspector.el);
   appRoot.append(consolePane.el);
 
@@ -381,7 +384,7 @@ function main(): void {
 
   // debug/automation handle (used by smoke tests + console poking)
   (window as unknown as Record<string, unknown>).__nexus = {
-    graph, state, navigate, selectCase, refreshStoplights, coverage, openWalkthrough, openIntake,
+    graph, state, navigate, selectCase, refreshStoplights, coverage, exposure, openWalkthrough, openIntake,
   };
 
   // the privacy gate refused a write: say why (in the server's words), then
@@ -828,7 +831,7 @@ function main(): void {
     }
     const paneIds: Record<TabName, string> = {
       graph: 'pane-graph', timeline: 'pane-timeline',
-      analysis: 'pane-analysis', coverage: 'pane-coverage',
+      analysis: 'pane-analysis', coverage: 'pane-coverage', exposure: 'pane-exposure',
       story: 'pane-story', guide: 'pane-guide', stats: 'pane-stats',
     };
     for (const pid of Object.values(paneIds)) {
@@ -838,6 +841,7 @@ function main(): void {
     if (tab === 'timeline') void timeline.refresh();
     if (tab === 'story') void story.refresh();
     if (tab === 'coverage') coverage.onOpen();
+    if (tab === 'exposure') exposure.onOpen();
     if (tab === 'analysis' && state.graph) analysis.refreshFromGraph(state.graph);
     if (tab === 'graph') { graph.fit(); updateGraphStatus(); }
     stats.setActive(tab === 'stats');

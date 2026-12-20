@@ -11,7 +11,10 @@ best-effort, and how to configure each.
   `{job_id}` → poll `GET /api/jobs/{id}` → ingest `results[].found[]` /
   `results[].info[]`. Tools per scan kind: username→sherlock+maigret,
   phone→phoneinfoga (`ignorant` is retired in the hub: it reported every number as
-  registered on Instagram), email→holehe, image→revimg.
+  registered on Instagram), email→holehe, image→revimg. E-mail scans pass
+  `options:{quiet:true}`: the hub drops the five holehe checks that can reach the
+  address's owner (password-recovery requests: Adobe, mail.ru, OK.ru, Samsung; and
+  Discord's, a real sign-up attempt). NEXUS never notifies a subject.
 - Ingest: entity per hit (dedup via normalized key), relation `uses` from the
   scanned entity, evidence per hit with tool+URL provenance.
 
@@ -91,10 +94,18 @@ best-effort, and how to configure each.
   `hub_snapshot`). Identifiers link to the person (`uses` 0.9); `run:true`
   queues the investigation.
 - **`investigate`** on a `person` — the ordered pathway, each step a log line:
-  ① anchors (emails → registrations, gravatar, HIBP) ② name discovery (GitHub
-  full-name search, Bluesky + Mastodon actor search, web results) ③ pattern
-  candidates derived from the name ④ sweep of every handle through the hub ⑤
-  profile enrichment (display name, avatar, bio, links) ⑥ identity scoring and
+  ① anchors — for each e-mail: registrations (holehe, quiet), gravatar, HIBP
+  (with a key), **the GitHub account whose commits carry the address**
+  (`search/commits q=author-email:`, key-less — the one route from an e-mail to a
+  GitHub login and the name typed on its commits), **infostealer logs** (Hudson
+  Rock's free lookup — the breach class that needs no paid key); for each phone:
+  the hub. ② name discovery (GitHub full-name search, Bluesky, Mastodon, Stack
+  Overflow, Codeberg, web results) ③ pattern candidates derived from the name ④
+  sweep of every handle through the hub ⑤ profile enrichment (display name,
+  avatar, bio, links, website, employer, published e-mail) ⑥ **pivots from the
+  subject's own websites** — the sites their vouched profiles list are read for
+  e-mails, phones and the accounts the owner claims (rel="me", h-card,
+  schema.org sameAs); new handles are swept once more ⑦ identity scoring and
   pivots. A handle nobody vouched for gets a fast first pass (sherlock only);
   supplied, linked or name-confirmed handles get the full site list.
 - **`link_names`** on a `username` — handle-first: sweep the handle, read its
@@ -116,8 +127,21 @@ best-effort, and how to configure each.
   showing another person's name −45. ≥70 likely-match, 40–69 possible-match,
   below noise. A display name is public text, not proof: "likely" means *this
   account publishes the subject's name* — confirm before acting on it.
-- **GitHub quota.** Name discovery and profile reads use the key-less GitHub
-  API: 60 core + 10 search requests an hour per IP, shared by every process
+- **Exposure assessment** — `GET /api/cases/{id}/exposure?person=` (Markdown:
+  `/exposure.md`; UI tab *exposure*; MCP `nexus_exposure`). What a stranger can
+  learn about a person, read off the case — nothing is fetched, so the same case
+  always reads the same. Ten classes, each marked **exposed / clear / not
+  examined**, with the rule borrowed from ARTEX: *a class with no entry is
+  unexamined, never clean* (no HIBP key → breach exposure is "not examined",
+  not "no breaches"). Findings carry severity (critical → low), evidence and the
+  fix, worst first. The **chain** is the shortest route on file from the bare
+  name to the most private fact (name → account → website → e-mail / phone).
+  Score 0–100 = weighted mean over the examined classes (linkability .25, breach
+  .15, stealer logs / registrations / code / footprint / disclosure .10 each,
+  website / photo .05); people-search and web mentions are listed but never
+  counted until a web-search key exists. A heuristic, labelled as one.
+- **GitHub quota.** Name discovery, profile reads and the commit search use the
+  key-less GitHub API: 60 core + 10 search requests an hour per IP, shared by every process
   on the machine. A deep investigation makes more than 60 profile reads, so
   late reads answer 403 (logged, skipped) until the hour turns. Set
   `GITHUB_TOKEN` (read-only, no scopes needed for public data) on nexus-server

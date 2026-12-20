@@ -20,10 +20,22 @@ pub struct NameHit {
     pub display_name: Option<String>,
     pub avatar: Option<String>,
     pub source: &'static str,
+    /// The profile's own address when the handle is not in the URL (Stack
+    /// Exchange profiles are numbered; the slug is a display name).
+    pub url: Option<String>,
+}
+
+impl NameHit {
+    /// Worth sweeping as a username elsewhere? A numbered profile's slug is a
+    /// display name, not a handle anybody reuses.
+    pub fn swept(&self) -> bool {
+        self.url.is_none()
+    }
 }
 
 const UA: &str = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0 Safari/537.36";
 const TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
+const AGENT_UA: &str = "nexus-osint-workbench/1.0";
 
 /// Site-restricted web queries beyond the broad one. GitHub is served by its
 /// own API, so it is not repeated here.
@@ -47,12 +59,87 @@ pub async fn search(http: &reqwest::Client, name: &str) -> (Vec<NameHit>, Vec<St
     github(http, name, &mut out, &mut notes).await;
     bluesky(http, name, &mut out, &mut notes).await;
     mastodon(http, name, &mut out, &mut notes).await;
+    stackexchange(http, name, &mut out, &mut notes).await;
+    codeberg(http, name, &mut out, &mut notes).await;
     web(http, name, &mut out, &mut notes).await;
     // strongest first: display name present, then by platform
     out.sort_by(|a, b| b.display_name.is_some().cmp(&a.display_name.is_some()).then_with(|| a.handle.cmp(&b.handle)));
     out.dedup_by(|a, b| a.platform == b.platform && a.handle.eq_ignore_ascii_case(&b.handle));
     out.truncate(25);
     (out, notes)
+}
+
+/// Stack Exchange's user search is key-less and matches the display name —
+/// so only the name itself counts (`inname` is a substring match: "Torvalds"
+/// also answers "Linus Torvalds Fan").
+async fn stackexchange(http: &reqwest::Client, name: &str, out: &mut Vec<NameHit>, notes: &mut Vec<String>) {
+    let url = format!(
+        "https://api.stackexchange.com/2.3/users?inname={}&site=stackoverflow&pagesize=20",
+        urlenc(name)
+    );
+    let v = match get_json(http, "stackexchange", "application/json", &url).await {
+        Ok(v) => v,
+        Err(e) => {
+            notes.push(format!("stack exchange unavailable: {e}"));
+            return;
+        }
+    };
+    let mut found = 0;
+    for it in v.get("items").and_then(|i| i.as_array()).into_iter().flatten() {
+        let Some(display) = it.get("display_name").and_then(|d| d.as_str()).map(str::trim).filter(|d| !d.is_empty()) else { continue };
+        // "Alexei Brown 42" is the name with a suffix
+        let base = display.trim_end_matches(|c: char| c.is_ascii_digit() || c.is_whitespace());
+        if !crate::connectors::enrich::looks_like_person(base) || !crate::connectors::enrich::same_person_name(base, name) {
+            continue;
+        }
+        let Some(link) = http_str(it.get("link")) else { continue };
+        let slug = link.trim_end_matches('/').rsplit('/').next().unwrap_or("");
+        if slug.len() < 2 {
+            continue;
+        }
+        out.push(NameHit {
+            platform: "stackoverflow.com".into(),
+            handle: slug.to_string(),
+            display_name: Some(display.to_string()),
+            avatar: http_str(it.get("profile_image")),
+            source: "stackexchange",
+            url: Some(link),
+        });
+        found += 1;
+    }
+    notes.push(format!("stack overflow: {found} user(s) with that display name"));
+}
+
+/// Codeberg (and any Forgejo host with the same API): search by full name.
+async fn codeberg(http: &reqwest::Client, name: &str, out: &mut Vec<NameHit>, notes: &mut Vec<String>) {
+    let url = format!("https://codeberg.org/api/v1/users/search?q={}&limit=20", urlenc(name));
+    let v = match get_json(http, "codeberg", "application/json", &url).await {
+        Ok(v) => v,
+        Err(e) => {
+            notes.push(format!("codeberg unavailable: {e}"));
+            return;
+        }
+    };
+    let mut found = 0;
+    for u in v.get("data").and_then(|d| d.as_array()).into_iter().flatten() {
+        let (Some(login), Some(full)) = (
+            u.get("login").and_then(|l| l.as_str()).map(str::trim),
+            u.get("full_name").and_then(|f| f.as_str()).map(str::trim).filter(|f| !f.is_empty()),
+        ) else { continue };
+        if login.is_empty() || !crate::connectors::enrich::looks_like_person(full) || !crate::connectors::enrich::same_person_name(full, name) {
+            continue;
+        }
+        out.push(NameHit {
+            platform: "codeberg.org".into(),
+            handle: login.to_string(),
+            display_name: Some(full.to_string()),
+            avatar: http_str(u.get("avatar_url")),
+            source: "codeberg",
+            url: None,
+        });
+        found += 1;
+    }
+    notes.push(format!("codeberg: {found} user(s) with that name"));
 }
 
 /// Web results: Brave first; DuckDuckGo's HTML endpoint when Brave refuses
@@ -82,8 +169,10 @@ async fn get_json(http: &reqwest::Client, source: &str, accept: &str, url: &str)
     if let Some(v) = github_cached(url) {
         return Ok(v);
     }
+    // Codeberg's WAF turns away a browser User-Agent it considers outdated —
+    // and takes an honest agent name where it refuses "Chrome/131.0"
     let resp = github_auth(http.get(url), url)
-        .header("user-agent", UA)
+        .header("user-agent", if source == "codeberg" { AGENT_UA } else { UA })
         .header("accept", accept)
         .timeout(TIMEOUT)
         .send()
@@ -95,7 +184,10 @@ async fn get_json(http: &reqwest::Client, source: &str, accept: &str, url: &str)
             let reset = resp.headers().get("x-ratelimit-reset").and_then(|v| v.to_str().ok());
             return Err(github_refused(reset));
         }
-        return Err(format!("{source} rate limit reached"));
+        // say what the service said — a refusal is not always a rate limit
+        let said = resp.text().await.unwrap_or_default();
+        let first = said.trim().lines().next().unwrap_or("").trim_start_matches('"').chars().take(120).collect::<String>();
+        return Err(format!("{source} refused the request (HTTP {status}){}", if first.is_empty() { String::new() } else { format!(": {first}") }));
     }
     if !status.is_success() {
         return Err(format!("{source} HTTP {status}"));
@@ -121,6 +213,7 @@ fn bluesky_hits(v: &Value, name: &str) -> Vec<NameHit> {
                         display_name: Some(display.to_string()),
                         avatar: http_str(a.get("avatar")),
                         source: "bluesky",
+                        url: None,
                     })
                 })
                 .collect()
@@ -147,6 +240,7 @@ fn mastodon_hits(v: &Value, name: &str) -> Vec<NameHit> {
                         display_name: Some(display.to_string()),
                         avatar: http_str(a.get("avatar")),
                         source: "mastodon",
+                        url: None,
                     })
                 })
                 .collect()
@@ -235,6 +329,7 @@ async fn github(http: &reqwest::Client, name: &str, out: &mut Vec<NameHit>, note
             display_name: None,
             avatar: avatar.clone(),
             source: "github",
+            url: None,
         };
         // display names cost one request each — verify the top few only
         if i < 4 {
@@ -278,6 +373,7 @@ async fn brave(http: &reqwest::Client, name: &str, out: &mut Vec<NameHit>) -> Re
                     display_name: block.display,
                     avatar: None,
                     source: "brave",
+                    url: None,
                 });
             }
         }
@@ -308,6 +404,7 @@ async fn ddg(http: &reqwest::Client, name: &str, out: &mut Vec<NameHit>) -> Resu
                     display_name: block.display,
                     avatar: None,
                     source: "duckduckgo",
+                    url: None,
                 });
             }
         }

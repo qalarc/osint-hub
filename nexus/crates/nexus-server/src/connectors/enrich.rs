@@ -20,10 +20,29 @@ pub struct Enriched {
     pub location: Option<String>,
     /// (platform, handle) pairs the profile itself vouches for.
     pub linked: Vec<(String, String)>,
+    /// A personal site the profile points at (GitHub `blog`, an h-card url).
+    pub website: Option<String>,
+    /// An employer, as written on the profile.
+    pub company: Option<String>,
+    /// An e-mail the profile publishes.
+    pub email: Option<String>,
+    /// The account is an organisation's, not a person's (GitHub `type`).
+    pub is_org: bool,
 }
 
 const UA: &str = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0 Safari/537.36";
 const TIMEOUT: std::time::Duration = std::time::Duration::from_secs(12);
+
+/// How much a platform's profile API can say beyond a name: a website, an
+/// employer, linked accounts. Ties are broken by the hub's confidence.
+pub fn priority(platform: &str) -> u8 {
+    match platform {
+        "github.com" => 3,
+        "gitlab.com" | "codeberg.org" | "keybase.io" => 2,
+        _ if supports(platform) => 1,
+        _ => 0,
+    }
+}
 
 /// Platforms with a key-less profile API, by reg_domain host.
 pub fn supports(platform: &str) -> bool {
@@ -38,6 +57,7 @@ pub fn supports(platform: &str) -> bool {
             | "telegram.me"
             | "mastodon.social"
             | "bsky.app"
+            | "codeberg.org"
     )
 }
 
@@ -160,7 +180,7 @@ async fn get_json(http: &reqwest::Client, url: &str) -> Result<Value, String> {
     }
     let resp = github_auth(http.get(url), url)
         .header("user-agent", UA)
-        .header("accept", "application/json")
+        .header("accept", if is_github(url) { "application/vnd.github+json" } else { "application/json" })
         .timeout(TIMEOUT)
         .send()
         .await
@@ -232,12 +252,44 @@ pub async fn profile(http: &reqwest::Client, platform: &str, handle: &str) -> Re
                 avatar: jstr(&v, "avatar_url").map(String::from),
                 bio: jstr(&v, "bio").map(String::from),
                 location: jstr(&v, "location").map(String::from),
+                // a bare domain in `blog` is still a site
+                website: jstr(&v, "blog").map(|b| if b.contains("://") { b.to_string() } else { format!("https://{b}") }),
+                company: jstr(&v, "company").map(String::from),
+                email: jstr(&v, "email").map(String::from),
+                is_org: v.get("type").and_then(Value::as_str) == Some("Organization"),
                 linked: Vec::new(),
             };
             if let Some(tw) = jstr(&v, "twitter_username") {
                 e.linked.push(("x.com".into(), tw.to_string()));
             }
+            // the accounts GitHub shows as linked on the profile
+            if let Ok(list) = get_json(http, &format!("https://api.github.com/users/{h}/social_accounts")).await {
+                if let Some(items) = list.as_array() {
+                    for it in items {
+                        if let Some(u) = jstr(it, "url") {
+                            if let Some((p, other)) = crate::connectors::namesearch::profile_from_url(u) {
+                                if !e.linked.iter().any(|(lp, lh)| *lp == p && lh.eq_ignore_ascii_case(&other)) {
+                                    e.linked.push((p, other));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
             Ok(e)
+        }
+        "codeberg.org" => {
+            let v = get_json(http, &format!("https://codeberg.org/api/v1/users/{h}")).await?;
+            Ok(Enriched {
+                platform: platform.into(),
+                handle: handle.into(),
+                url: format!("https://codeberg.org/{handle}"),
+                display_name: jstr(&v, "full_name").and_then(|n| clean_display(n, handle)),
+                avatar: jstr(&v, "avatar_url").map(String::from),
+                website: jstr(&v, "website").map(String::from),
+                location: jstr(&v, "location").map(String::from),
+                ..Default::default()
+            })
         }
         "gitlab.com" => {
             let v = get_json(http, &format!("https://gitlab.com/api/v4/users?username={h}")).await?;
@@ -253,7 +305,9 @@ pub async fn profile(http: &reqwest::Client, platform: &str, handle: &str) -> Re
                 avatar: jstr(u, "avatar_url").map(String::from),
                 bio: jstr(u, "bio").map(String::from),
                 location: jstr(u, "location").map(String::from),
+                website: jstr(u, "website_url").map(String::from),
                 linked: Vec::new(),
+                ..Default::default()
             })
         }
         "keybase.io" => {
@@ -372,6 +426,27 @@ pub async fn profile(http: &reqwest::Client, platform: &str, handle: &str) -> Re
     }
 }
 
+/// Who commits under this e-mail: (GitHub login, name typed on the commits).
+///
+/// Git history keeps the address on every commit; GitHub's commit search reads
+/// it back — the one key-less route from an e-mail to a GitHub account and the
+/// name written next to it. Commits whose author has no GitHub account are
+/// skipped. `total_count` is not read: unqualified it is an estimate in the
+/// hundreds of millions whatever the address.
+pub async fn commit_authors(http: &reqwest::Client, email: &str) -> Result<Vec<(String, Option<String>)>, String> {
+    let url = format!("https://api.github.com/search/commits?q=author-email:{}&per_page=30", urlenc(email));
+    let v = get_json(http, &url).await?;
+    let mut out: Vec<(String, Option<String>)> = Vec::new();
+    for it in v.get("items").and_then(|i| i.as_array()).into_iter().flatten() {
+        let Some(login) = it.pointer("/author/login").and_then(|l| l.as_str()) else { continue };
+        let name = it.pointer("/commit/author/name").and_then(|n| n.as_str()).map(String::from);
+        if !out.iter().any(|(l, _)| l.eq_ignore_ascii_case(login)) {
+            out.push((login.to_string(), name));
+        }
+    }
+    Ok(out)
+}
+
 fn provider_platform(provider: &str) -> Option<&'static str> {
     match provider {
         "github" => Some("github.com"),
@@ -480,6 +555,18 @@ pub fn attach(store: &Store, profile_id: &str, e: &Enriched) -> Result<(), Strin
     }
     if let Some(l) = &e.location {
         obj.insert("location".into(), json!(l));
+    }
+    if let Some(w) = &e.website {
+        obj.insert("website".into(), json!(w));
+    }
+    if let Some(c) = &e.company {
+        obj.insert("company".into(), json!(c));
+    }
+    if let Some(m) = &e.email {
+        obj.insert("email".into(), json!(m));
+    }
+    if e.is_org {
+        obj.insert("org".into(), json!(true));
     }
     if !e.linked.is_empty() {
         obj.insert(
