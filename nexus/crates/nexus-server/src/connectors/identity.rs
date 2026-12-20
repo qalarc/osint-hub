@@ -6,16 +6,22 @@
 //! `johnf` hits 300 sites and proves nothing).
 //!
 //!   +55  supplied by the analyst (origin = provided)
-//!   +45  vouched for by a profile of the subject (origin = linked)
+//!   +45  vouched for by a profile of the subject (origin = linked) — unless
+//!        that profile shows someone else's name, which is worth −45 instead
 //!   +45  found by searching the name, and the profile shows that name
 //!   +30  a profile of the handle shows the person's name
 //!   +35  handle == email local-part (+20 fuzzy)
 //!   +30  gravatar profile links a platform the handle is on
 //!   +25  email is registered on a platform the handle is on
 //!   +15  handle contains the full name (+6 one token)
-//!   −25  same platforms light up for most sibling candidates (collisions)
+//!   −25  same platforms light up for most sibling candidates (collisions) —
+//!        only −10 once a profile of the handle shows the name, and not at all
+//!        for a name-search hit confirmed that way: a platform being popular
+//!        says nothing about *existence*, and is no answer to a published name
 //!   −20  bare first/last name — collisions almost certain
-//!   −15  a profile of the handle shows a different person's name
+//!   −35  the handle is the name plus another word ("brendaneich-sudo") —
+//!        most often a fan, parody or backup account
+//!   −45  a profile of the handle shows a different person's name
 //!
 //! Score 0-100 → verdict: ≥70 likely-match, 40-69 possible, <40 noise.
 
@@ -169,6 +175,37 @@ pub fn score(
     let derived = candidates.iter().filter(|c| origin_of(c) == "derived").count();
     let hot = |p: &str| derived >= 3 && platform_counts.get(p).copied().unwrap_or(0) * 5 >= derived * 3;
 
+    // Whose name each handle's profiles show, and which handle a profile
+    // belongs to (a "linked" handle is vouched for by the profile it was
+    // found on). A conflict is either a shown name that is the subject's
+    // neither, or the one enrichment recorded as such (`name_conflict`).
+    let norm = |u: &str| u.trim().trim_end_matches('/').to_lowercase();
+    let mut handle_of_profile: std::collections::HashMap<String, String> = std::collections::HashMap::new();
+    let mut conflicts: std::collections::HashMap<String, Vec<(String, String)>> = std::collections::HashMap::new();
+    for c in candidates {
+        for p in profiles_of(g, &c.id) {
+            if let Some(u) = p.data.get("url").and_then(|x| x.as_str()) {
+                handle_of_profile.entry(norm(u)).or_insert_with(|| c.id.clone());
+            }
+            let platform = p.data.get("platform").or_else(|| p.data.get("host")).and_then(|x| x.as_str()).unwrap_or("");
+            let other = p
+                .data
+                .get("name_conflict")
+                .and_then(|x| x.as_str())
+                .or_else(|| {
+                    p.data
+                        .get("display_name")
+                        .and_then(|d| d.as_str())
+                        .filter(|d| super::enrich::looks_like_person(d) && !same_person_name(d, &name))
+                })
+                .map(String::from);
+            if let Some(n) = other {
+                conflicts.entry(c.id.clone()).or_default().push((platform.to_string(), n));
+            }
+        }
+    }
+    let dedup = |items: Vec<String>| -> Vec<String> { items.into_iter().collect::<std::collections::BTreeSet<_>>().into_iter().collect() };
+
     let mut out = Vec::new();
     for c in candidates {
         let mut signals: Vec<Value> = Vec::new();
@@ -176,7 +213,15 @@ pub fn score(
         // origin
         match origin_of(c) {
             "provided" => signal(&mut signals, "supplied by the analyst".into(), 55),
-            "linked" => signal(&mut signals, "vouched for by a verified profile of the subject".into(), 45),
+            "linked" => {
+                let found_on = c.data.get("linked_via").and_then(|x| x.as_str()).and_then(|u| handle_of_profile.get(&norm(u))).cloned();
+                let stranger = found_on.is_some_and(|s| s != c.id && conflicts.contains_key(&s));
+                if stranger {
+                    signal(&mut signals, "linked from a profile that shows another person's name".into(), -45);
+                } else {
+                    signal(&mut signals, "vouched for by a profile of the subject".into(), 45);
+                }
+            }
             "name_search" => {
                 let matched = c.data.get("name_match").and_then(|m| m.as_bool()).unwrap_or(false);
                 signal(
@@ -195,17 +240,12 @@ pub fn score(
         // profiles of this handle: shown names
         let profiles = profiles_of(g, &c.id);
         let mut shows_name = false;
-        let mut conflict = false;
         for p in &profiles {
             let Some(display) = p.data.get("display_name").and_then(|d| d.as_str()) else {
                 continue;
             };
-            if super::enrich::looks_like_person(display) {
-                if same_person_name(display, &name) {
-                    shows_name = true;
-                } else {
-                    conflict = true;
-                }
+            if super::enrich::looks_like_person(display) && same_person_name(display, &name) {
+                shows_name = true;
             }
         }
         if shows_name {
@@ -216,8 +256,14 @@ pub fn score(
                 .collect();
             signal(&mut signals, format!("profile on {} shows the name “{name}”", platforms.join(", ")), 30);
         }
-        if conflict {
-            signal(&mut signals, "a profile of this handle shows a different person's name".into(), -15);
+        if let Some(list) = conflicts.get(&c.id) {
+            let names = dedup(list.iter().map(|(_, n)| format!("“{n}”")).collect());
+            let platforms = dedup(list.iter().map(|(p, _)| p.clone()).filter(|p| !p.is_empty()).collect());
+            signal(
+                &mut signals,
+                format!("profile on {} shows another person's name — {}", platforms.join(", "), names.join(", ")),
+                -45,
+            );
         }
 
         // email anchors
@@ -242,7 +288,9 @@ pub fn score(
         // there is: the handle IS the name ("brendaneich" for Brendan Eich)
         let lc = c.label.to_lowercase();
         let squeeze = |s: &str| s.chars().filter(|ch| ch.is_alphanumeric()).collect::<String>().to_lowercase();
-        let exact = name_tokens.len() >= 2 && squeeze(&lc) == squeeze(&name);
+        let sq = squeeze(&lc);
+        let nsq = squeeze(&name);
+        let exact = name_tokens.len() >= 2 && sq == nsq;
         let token_hits: Vec<&String> = name_tokens.iter().filter(|t| lc.contains(t.as_str())).collect();
         if exact {
             signal(&mut signals, "handle is exactly the name".into(), 20);
@@ -253,6 +301,18 @@ pub fn score(
         } else if origin_of(c) == "derived" {
             signal(&mut signals, "handle does not contain the name".into(), -10);
         }
+        // the name plus another word ("brendaneich-sudo") is most often a fan,
+        // parody or backup account — never read it as the person's own
+        if !exact && name_tokens.len() >= 2 && !nsq.is_empty() {
+            let extra = sq.find(&nsq).map(|i| {
+                let mut rest = format!("{}{}", &sq[..i], &sq[i + nsq.len()..]);
+                rest.retain(|ch| ch.is_alphabetic()); // a number is not a word
+                rest
+            });
+            if let Some(w) = extra.filter(|w| w.chars().count() >= 3) {
+                signal(&mut signals, format!("handle adds the word “{w}” to the name — often a fan, parody or backup account"), -35);
+            }
+        }
 
         // collision penalties
         let bare = !exact && token_hits.len() == 1 && !lc.contains(['.', '_', '-']) && name_tokens.contains(&lc);
@@ -260,18 +320,26 @@ pub fn score(
             signal(&mut signals, "bare first/last name — collisions almost certain".into(), -20);
         }
         let hot_hits: Vec<&String> = hits.iter().filter(|p| hot(p)).collect();
-        if !hot_hits.is_empty() && origin_of(c) != "provided" {
-            // a handle that is literally the name and publishes it is not a
-            // pattern guess — the discount is softened for it
-            let softened = exact && shows_name;
+        let by_name_search = origin_of(c) == "name_search" && c.data.get("name_match").and_then(|m| m.as_bool()).unwrap_or(false);
+        // a popular platform says nothing about *existence*; once the handle's
+        // own profiles publish the name that is the evidence, and it is not
+        // discounted — fully so for a name-search hit confirmed that way
+        let discount = if by_name_search && shows_name {
+            0
+        } else if shows_name {
+            -10
+        } else {
+            -25
+        };
+        if !hot_hits.is_empty() && origin_of(c) != "provided" && discount != 0 {
             signal(
                 &mut signals,
                 format!(
                     "{} platform(s) light up for most candidates too{}",
                     hot_hits.len(),
-                    if softened { " — but this handle is the name itself" } else { "" }
+                    if discount == -10 { " — but a profile of this handle shows the name" } else { "" }
                 ),
-                if softened { -10 } else { -25 },
+                discount,
             );
         }
 
@@ -435,5 +503,155 @@ mod tests {
         let variant = scored.iter().find(|s| s.label == "brendaneich-sudo").unwrap();
         assert_eq!(variant.verdict, "possible-match", "{variant:?}");
         assert!(exact.score > variant.score, "{exact:?} vs {variant:?}");
+    }
+
+    /// A handle linked to a person, with its profiles: `(platform, url, data)`.
+    #[allow(clippy::too_many_arguments)]
+    fn add_handle(
+        store: &nexus_core::Store,
+        case: &str,
+        person: &Entity,
+        label: &str,
+        origin: &str,
+        data: Value,
+        profiles: &[(&str, &str, Value)],
+        nodes: &mut Vec<Entity>,
+        edges: &mut Vec<nexus_core::Relation>,
+    ) -> Entity {
+        let mut data = data;
+        data["origin"] = json!(origin);
+        let h = store
+            .add_entity(case, NewEntity::new(EType::Username, label).with_data(data))
+            .unwrap()
+            .entity;
+        for (platform, url, pdata) in profiles {
+            let mut pdata = pdata.clone();
+            pdata["platform"] = json!(platform);
+            pdata["url"] = json!(url);
+            let p = store
+                .add_entity(case, NewEntity::new(EType::SocialProfile, &format!("{label} @ {platform}")).with_data(pdata))
+                .unwrap()
+                .entity;
+            edges.push(store.add_relation(NewRelation::new(case, &h.id, &p.id, "has_profile")).unwrap());
+            nodes.push(p);
+        }
+        edges.push(store.add_relation(NewRelation::new(case, &person.id, &h.id, "uses")).unwrap());
+        nodes.push(h.clone());
+        h
+    }
+
+    fn person_case(name: &str) -> (nexus_core::Store, String, Entity) {
+        let store = nexus_core::Store::open_memory().unwrap();
+        let c = store.create_case("t", "", &[]).unwrap();
+        let person = store.add_entity(&c.id, NewEntity::new(EType::Person, name)).unwrap().entity;
+        (store, c.id, person)
+    }
+
+    /// The self-proof: a name search finds "qalarc" for Alexei Brown and a
+    /// second platform publishes the name — while GitHub and Hugging Face also
+    /// light up for every pattern guess. Popular platforms must not cancel it.
+    #[test]
+    fn a_name_search_hit_confirmed_on_a_second_platform_is_likely_despite_popular_platforms() {
+        let (store, case, person) = person_case("Alexei Brown");
+        let (mut nodes, mut edges) = (vec![person.clone()], Vec::new());
+        add_handle(
+            &store, &case, &person, "qalarc", "name_search", json!({"name_match": true}),
+            &[
+                ("github.com", "https://github.com/qalarc", json!({"display_name": "Qalarc"})),
+                ("huggingface.co", "https://huggingface.co/qalarc", json!({"display_name": "Alexei Brown"})),
+            ],
+            &mut nodes, &mut edges,
+        );
+        for guess in ["abrown", "browna", "alexeib"] {
+            add_handle(
+                &store, &case, &person, guess, "derived", json!({}),
+                &[
+                    ("github.com", &format!("https://github.com/{guess}"), json!({})),
+                    ("huggingface.co", &format!("https://huggingface.co/{guess}"), json!({})),
+                ],
+                &mut nodes, &mut edges,
+            );
+        }
+        let g = Graph { nodes, edges };
+        let scored = score(&g, &person, None, &[], &[], &handles_of(&g, &person.id));
+        assert_eq!(scored[0].label, "qalarc", "{scored:?}");
+        assert_eq!(scored[0].verdict, "likely-match", "{:?}", scored[0]);
+        assert!(scored[0].signals.iter().all(|s| s["weight"] != -25), "{:?}", scored[0]);
+        assert!(scored[1..].iter().all(|s| s.verdict == "noise"), "{scored:?}");
+    }
+
+    /// Enrichment records a stranger's name as `name_conflict`; it used to be
+    /// ignored and the stranger outranked the subject's real account.
+    #[test]
+    fn a_recorded_name_conflict_is_a_strong_negative_and_names_the_stranger() {
+        let (store, case, person) = person_case("Alexei Brown");
+        let (mut nodes, mut edges) = (vec![person.clone()], Vec::new());
+        add_handle(
+            &store, &case, &person, "alexeib", "derived", json!({}),
+            &[("github.com", "https://github.com/alexeib", json!({"name_conflict": "Alexei Baevski"}))],
+            &mut nodes, &mut edges,
+        );
+        let g = Graph { nodes, edges };
+        let scored = score(&g, &person, None, &[], &[], &handles_of(&g, &person.id));
+        assert_eq!(scored[0].verdict, "noise", "{scored:?}");
+        let text = scored[0].signals.iter().map(|s| s["signal"].as_str().unwrap_or("").to_string()).collect::<Vec<_>>().join(" | ");
+        assert!(text.contains("Alexei Baevski"), "{text}");
+    }
+
+    /// A handle spawned from a stranger's profile page gets no voucher; one
+    /// spawned from the subject's own profile does.
+    #[test]
+    fn a_handle_linked_from_a_strangers_profile_gets_no_voucher() {
+        let (store, case, person) = person_case("Alexei Brown");
+        let (mut nodes, mut edges) = (vec![person.clone()], Vec::new());
+        add_handle(
+            &store, &case, &person, "qalarc", "provided", json!({}),
+            &[("github.com", "https://github.com/qalarc", json!({"display_name": "Qalarc"}))],
+            &mut nodes, &mut edges,
+        );
+        add_handle(
+            &store, &case, &person, "alexeib", "derived", json!({}),
+            &[("github.com", "https://github.com/alexeib", json!({"name_conflict": "Alexei Baevski"}))],
+            &mut nodes, &mut edges,
+        );
+        add_handle(
+            &store, &case, &person, "alexei_baevski", "linked",
+            json!({"linked_via": "https://github.com/alexeib/"}), &[],
+            &mut nodes, &mut edges,
+        );
+        add_handle(
+            &store, &case, &person, "fivelidz", "linked",
+            json!({"linked_via": "https://github.com/qalarc"}), &[],
+            &mut nodes, &mut edges,
+        );
+        let g = Graph { nodes, edges };
+        let scored = score(&g, &person, None, &[], &[], &handles_of(&g, &person.id));
+        let stranger = scored.iter().find(|s| s.label == "alexei_baevski").unwrap();
+        assert_eq!(stranger.verdict, "noise", "{stranger:?}");
+        assert!(stranger.signals.iter().any(|s| s["weight"] == -45), "{stranger:?}");
+        let own = scored.iter().find(|s| s.label == "fivelidz").unwrap();
+        assert!(own.score >= 45 && own.verdict == "possible-match", "{own:?}");
+    }
+
+    /// "brendaneich-sudo" publishes the name — it is still a parody account.
+    /// A number is not a word: "brendaneich2" is not read that way.
+    #[test]
+    fn a_handle_that_adds_a_word_to_the_name_is_not_taken_for_the_person() {
+        let (store, case, person) = person_case("Brendan Eich");
+        let (mut nodes, mut edges) = (vec![person.clone()], Vec::new());
+        for label in ["brendaneich-sudo", "brendaneich2"] {
+            add_handle(
+                &store, &case, &person, label, "name_search", json!({"name_match": true}),
+                &[("github.com", &format!("https://github.com/{label}"), json!({"display_name": "Brendan Eich"}))],
+                &mut nodes, &mut edges,
+            );
+        }
+        let g = Graph { nodes, edges };
+        let scored = score(&g, &person, None, &[], &[], &handles_of(&g, &person.id));
+        let parody = scored.iter().find(|s| s.label == "brendaneich-sudo").unwrap();
+        assert_eq!(parody.verdict, "possible-match", "{parody:?}");
+        assert!(parody.signals.iter().any(|s| s["signal"].as_str().is_some_and(|t| t.contains("“sudo”"))), "{parody:?}");
+        let numbered = scored.iter().find(|s| s.label == "brendaneich2").unwrap();
+        assert_eq!(numbered.verdict, "likely-match", "{numbered:?}");
     }
 }

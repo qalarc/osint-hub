@@ -2,11 +2,14 @@
 
 from __future__ import annotations
 
+import os
 import threading
 import unittest
 from unittest import mock
 
 import hits
+import jobs
+import tools
 
 
 def found(tool: str, url: str, site: str, handle: str = "torvalds") -> dict:
@@ -21,6 +24,7 @@ class FakeJob:
         self.verify = {"state": "pending"}
         self.hits = hits.build_hits(results, "username")
         self.emitted = []
+        self.options = {}
 
     def emit(self, event, **data):
         self.emitted.append((event, data))
@@ -169,6 +173,37 @@ class Urls(unittest.TestCase):
         self.assertEqual(hits.reg_domain("forums.envato.com"), "envato.com")
         self.assertEqual(hits.reg_domain("something.co.uk"), "something.co.uk")
         self.assertEqual(hits.reg_domain("github.com"), "github.com")
+
+
+
+class RetiredTools(unittest.TestCase):
+    """A retired tool is neither offered nor run — and never reads as a clean "done".
+
+    `ignorant` reported every number as registered on Instagram (any reply but
+    "No users found" counted), verified 2026-12-20 on numbers nobody owns.
+    """
+
+    RES = {"tool": "ignorant", "qtype": "phone", "qvalue": "+61400000000", "found": [], "info": []}
+
+    def test_not_offered_and_not_run(self):
+        with mock.patch.dict(os.environ, {"OSINT_ENABLE_IGNORANT": ""}):
+            row = next(t for t in tools.tool_status() if t["id"] == "ignorant")
+            self.assertFalse(row["installed"])
+            self.assertIn("retired", row)
+            res = dict(self.RES, status="running")
+            jobs.JobsManager.__new__(jobs.JobsManager)._run_tool(FakeJob([res]), res)
+            self.assertEqual(res["status"], "error")
+            self.assertIn("retired", res["error"])
+            self.assertEqual(res["found"], [])
+
+    def test_opt_in_reaches_the_normal_path(self):
+        with mock.patch.dict(os.environ, {"OSINT_ENABLE_IGNORANT": "1"}):
+            row = next(t for t in tools.tool_status() if t["id"] == "ignorant")
+            self.assertNotIn("retired", row)
+            res = dict(self.RES, status="running")
+            with mock.patch.object(jobs, "resolve_exe", return_value=None):
+                with self.assertRaises(FileNotFoundError):  # past the retired branch
+                    jobs.JobsManager.__new__(jobs.JobsManager)._run_tool(FakeJob([res]), res)
 
 
 if __name__ == "__main__":

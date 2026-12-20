@@ -437,6 +437,17 @@ async fn sweep_handles(
     (total, swept, skipped)
 }
 
+/// What a profile's shown name says about its handle's owner.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum NameCheck {
+    /// the profile publishes the owner's name
+    Confirmed,
+    /// the profile publishes someone else's name
+    Conflict,
+    /// no personal name shown, or the name belongs to someone already in the case
+    Other,
+}
+
 /// A profile showed a personal name → link it to a person.
 ///
 /// - the handle's owner has that name → confirm (`name_match`)
@@ -449,10 +460,10 @@ fn link_name(
     handle: &nexus_core::Entity,
     profile: &nexus_core::Entity,
     e: &crate::connectors::enrich::Enriched,
-) -> Result<(), String> {
+) -> Result<NameCheck, String> {
     use crate::connectors::enrich::{looks_like_person, same_person_name};
     let Some(display) = e.display_name.as_deref().filter(|d| looks_like_person(d)) else {
-        return Ok(());
+        return Ok(NameCheck::Other);
     };
     let store = &state.store;
     let g = nexus_core::load_graph(store, &rec.case_id).map_err(|x| x.to_string())?;
@@ -478,7 +489,7 @@ fn link_name(
             });
             log_line(rec, "info", &format!("{}: {} profile shows “{display}” — the subject's name", handle.label, e.platform));
         }
-        return Ok(());
+        return Ok(NameCheck::Confirmed);
     }
 
     // someone already in the case
@@ -503,12 +514,18 @@ fn link_name(
                 .map_err(|x| x.to_string())?;
             log_line(rec, "info", &format!("{}: {} profile shows “{display}” — linked to the person in this case", handle.label, e.platform));
         }
-        return Ok(());
+        return Ok(NameCheck::Other);
     }
 
     // an owner with a different name → not this person's profile
     if let Some(owner) = owners.first() {
-        let mut data = profile.data.clone();
+        // the profile was enriched a moment ago — reload it, or this patch
+        // would wipe the name, avatar and bio that were just written
+        let current = store
+            .get_entity(&profile.id)
+            .map_err(|x| x.to_string())?
+            .unwrap_or_else(|| profile.clone());
+        let mut data = current.data.clone();
         if let Some(o) = data.as_object_mut() {
             o.insert("name_conflict".into(), json!(display));
         }
@@ -518,7 +535,7 @@ fn link_name(
         log_line(rec, "info", &format!(
             "{}: {} profile shows “{display}”, not “{}” — not the subject's name", handle.label, e.platform, owner.label
         ));
-        return Ok(());
+        return Ok(NameCheck::Conflict);
     }
 
     // no owner: the name is pulled from the profile
@@ -546,7 +563,7 @@ fn link_name(
             .with_source("profile_enrichment"),
     );
     log_line(rec, "info", &format!("name pulled from {} profile: “{display}” — new person linked to {}", e.platform, handle.label));
-    Ok(())
+    Ok(NameCheck::Other)
 }
 
 /// Accounts a profile vouches for (Keybase proofs, GitHub → X) become handles
@@ -637,8 +654,21 @@ async fn enrich_and_link(state: &Arc<AppState>, rec: &Arc<TaskRec>, handles: &[n
                                 .with_confidence(0.9),
                         );
                     }
-                    let _ = link_name(state, rec, h, &p, &e);
-                    let _ = link_linked(state, rec, h, &e);
+                    let check = link_name(state, rec, h, &p, &e);
+                    // the accounts a profile links to belong to the subject only
+                    // once the profile itself does — a stranger's page vouches
+                    // for nothing (it used to spawn "linked" handles worth +45)
+                    let vouched = match &check {
+                        Ok(NameCheck::Conflict) => false,
+                        Ok(NameCheck::Confirmed) => true,
+                        _ => {
+                            crate::connectors::identity::origin_of(h) == "provided"
+                                || h.data.get("name_match").and_then(|m| m.as_bool()).unwrap_or(false)
+                        }
+                    };
+                    if vouched {
+                        let _ = link_linked(state, rec, h, &e);
+                    }
                 }
                 Err(err) => {
                     // a platform's quota runs out once per task — say it once

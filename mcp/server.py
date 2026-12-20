@@ -69,7 +69,7 @@ DATING_DOMAINS = {
     "eharmony.com",
 }
 
-_ALL_TOOLS = ["sherlock", "maigret", "phoneinfoga", "ignorant", "holehe", "revimg"]
+_ALL_TOOLS = ["sherlock", "maigret", "phoneinfoga", "holehe", "revimg"]  # ignorant: retired in the hub
 _cache: dict = {"base": None, "mode": None}
 
 
@@ -343,7 +343,7 @@ def osint_case(
     max_wait: float = 180.0,
 ) -> dict:
     """Full case scan — any mix of username, phone, email, image URL.
-    Full backend: sherlock+maigret (accounts), phoneinfoga+ignorant (phone facts),
+    Full backend: sherlock+maigret (accounts), phoneinfoga (phone facts),
     holehe (email registrations), revimg (pages where the image appears).
     Lite mode: username checks + phone pivots only."""
     return _lite_or_full_case(username, phone, email, image_url, max_wait)
@@ -357,7 +357,7 @@ def osint_username(username: str, max_wait: float = 180.0) -> dict:
 
 @mcp.tool()
 def osint_phone(phone: str, max_wait: float = 120.0) -> dict:
-    """Phone intelligence: number facts, country/carrier (full) + search pivots; registrations (ignorant)."""
+    """Phone intelligence: number facts, country/carrier (full) + search pivots."""
     return _lite_or_full_case(phone=phone, max_wait=max_wait)
 
 

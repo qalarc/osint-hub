@@ -266,6 +266,16 @@ TOOLS: dict[str, dict] = {
         "hint": ".venv/bin/pip install ignorant",
         "build": _ignorant,
         "parse": lambda line: parse_plus_line(line, require_url=False),
+        # Not run unless OSINT_ENABLE_IGNORANT=1 (jobs._run_tool). Verified
+        # 2026-12-20 on numbers nobody owns: its Instagram module counts any
+        # reply but "No users found" as registered — so every number comes back
+        # "registered on instagram.com" — and its Amazon and Snapchat endpoints
+        # no longer answer. Last released 2021-03; it also upgrades itself from
+        # PyPI on every run when a newer version appears.
+        "retired": (
+            "reports a number as registered on Instagram whatever Instagram answers "
+            "(checked on made-up numbers); its other two site checks no longer work"
+        ),
     },
     "searchphone": {
         "name": "SearchPhone",
@@ -282,19 +292,23 @@ TOOLS: dict[str, dict] = {
 def tool_status() -> list[dict]:
     out = []
     for tid, spec in TOOLS.items():
-        installed = bool(resolve_exe(tid)) or bool(
-            spec.get("enabled_check") and spec["enabled_check"]()
+        retired = spec.get("retired") if os.environ.get(f"OSINT_ENABLE_{tid.upper()}") != "1" else None
+        installed = not retired and (
+            bool(resolve_exe(tid)) or bool(spec.get("enabled_check") and spec["enabled_check"]())
         )
-        out.append(
-            {
-                "id": tid,
-                "name": spec["name"],
-                "kind": spec["kind"],
-                "installed": installed,
-                "description": spec["description"],
-                "hint": spec["hint"],
-            }
-        )
+        row = {
+            "id": tid,
+            "name": spec["name"],
+            "kind": spec["kind"],
+            "installed": installed,
+            "description": spec["description"],
+            "hint": spec["hint"],
+        }
+        if retired:
+            # an installed tool that is not run must not be offered as available
+            row["retired"] = retired
+            row["hint"] = f"retired — not run; set OSINT_ENABLE_{tid.upper()}=1 to run it anyway"
+        out.append(row)
     return out
 
 

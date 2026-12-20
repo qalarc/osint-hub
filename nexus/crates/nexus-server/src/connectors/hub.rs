@@ -154,7 +154,10 @@ fn etype_for_qtype(qtype: &str) -> Option<EType> {
 fn tools_for(kind: &str, fast: bool) -> &'static [&'static str] {
     match kind {
         "email" => &["holehe"],
-        "phone" => &["phoneinfoga", "ignorant"],
+        // phoneinfoga only: `ignorant` counted every number as "registered on
+        // Instagram" (any reply but "No users found") and its other checks no
+        // longer answer — the hub has retired it
+        "phone" => &["phoneinfoga"],
         "image" => &["revimg"],
         _ if fast => &["sherlock"],
         _ => &["sherlock", "maigret"],
