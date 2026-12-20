@@ -41,7 +41,10 @@
 
    DETECTION RULES (conservative by design — verified empirically 2026-09,
    re-verified 2026-12: x.com, last.fm, myanimelist.net and roblox.com had
-   become soft-404s — every random handle "found" — and were removed)
+   become soft-404s — every random handle "found" — and were removed. The same
+   month medium.com began answering 200 for every handle when probed from the
+   Workers edge (403 from a home line, so only the deployed engine shows it);
+   it stays in the list behind a sniff rule)
    -----------------------------------------------------------------------
    Sites were probed with a known-existing and a known-missing username:
    only platforms whose missing-profile response is reliably distinguishable
@@ -54,8 +57,9 @@
      redirUser             found ⇔ 2xx, or 3xx whose Location still contains
                            the username (canonicalisation redirect; missing is
                            a plain 404 on these sites)
-     sniff                 2xx AND cheap body markers (tiny JSON pages or the
-                           steam error string; body reads skipped if huge)
+     sniff                 2xx AND body markers (tiny JSON pages, the steam
+                           error string, or a real Medium profile's open-graph
+                           tags; body reads skipped if huge)
 
    No state, no KV, no analytics. A best-effort in-memory per-IP rate limiter
    (30/hour) lives only for the isolate's lifetime — best effort, not a
@@ -142,7 +146,11 @@ const SITES = [
   { site: 'GitHub Pages',      url: u => 'https://' + u + '.github.io/' },                   /* probe: 200/404 */
   { site: 'GitLab',            url: u => 'https://gitlab.com/' + u },                        /* probe: 200/302→login (missing) */
   { site: 'YouTube',           url: u => 'https://www.youtube.com/@' + u },                  /* probe: 200/404 */
-  { site: 'Medium',            url: u => 'https://medium.com/@' + u },                       /* probe: 200/403 (missing) */
+  { site: 'Medium',            url: u => 'https://medium.com/@' + u,
+    sniff: { present: ['property="og:title"', 'Read writing from '] } },
+                                /* 200 for ANY handle from the edge (2026-12-20, 9 missing / 3 real): a missing
+                                   one gets an ~85 KB generic page with no open-graph tags; a real profile
+                                   (~230 KB) carries both markers */
   { site: 'Dev.to',            url: u => 'https://dev.to/' + u },                            /* probe: 200/404 */
   { site: 'DeviantArt',        url: u => 'https://www.deviantart.com/' + u },                /* probe: 200/404 */
   { site: 'Behance',           url: u => 'https://www.behance.net/' + u },                   /* probe: 200/404 */
