@@ -1,15 +1,18 @@
 /**
- * Subject intake — the ordered front door of an investigation.
+ * Subject intake — the front door of an investigation.
  *
  * One form for everything known about a person. On submit every identifier is
  * recorded and linked to the person (POST /api/cases/{id}/intake; with no case
  * open, POST /api/intake creates one named after the subject). With "run the
- * investigation" ticked NEXUS queues the ordered pathway: anchors → name
- * search → handle sweep → profile enrichment → identity scoring → pivots.
- * A lone handle goes the other way first: the name behind it is pulled, then
- * that person is investigated.
+ * investigation" ticked NEXUS queues one: LLM-led where the instance has a
+ * model key (a model reads what is known and chooses each next lookup), else
+ * the ordered pathway — anchors → name search → handle sweep → profile
+ * enrichment → identity scoring → pivots. "driven by" makes the choice
+ * explicit. A lone handle goes the other way first: the name behind it is
+ * pulled, then that person is investigated.
  */
-import { api, type IntakeBody, type IntakeResult } from './api';
+import { api, type IntakeBody, type IntakeDriver, type IntakeResult } from './api';
+import { caps, onCapsChange } from './caps';
 import { h, openModal, toast } from './dom';
 
 export interface IntakeOptions {
@@ -72,6 +75,43 @@ export function openIntakeModal(opts: IntakeOptions): void {
   notesTa.value = pre.notes ?? '';
 
   const runIn = h('input', { type: 'checkbox', checked: true }) as HTMLInputElement;
+  // who drives: the server picks for "automatic" — a model where a key is
+  // configured, the ordered steps where none is
+  const agentOpt = h('option', { value: 'agent' }, 'LLM-led') as HTMLOptionElement;
+  const driverSel = h('select', {
+    class: 'input input-sm', 'aria-label': 'who drives the investigation',
+  },
+    h('option', { value: 'auto' }, 'automatic'),
+    agentOpt,
+    h('option', { value: 'pipeline' }, 'ordered steps'),
+  ) as HTMLSelectElement;
+  driverSel.value = 'auto';
+  const driverNote = h('span', { class: 'muted small intake-driver-note' });
+  const driverRow = h('div', { class: 'intake-driver' },
+    h('span', { class: 'muted small' }, 'driven by'),
+    driverSel,
+    driverNote,
+  );
+  /** The choice, the instance's model key and the checkbox — said in one line. */
+  const explainDriver = (): void => {
+    const llm = caps.llm;
+    agentOpt.disabled = !llm;
+    agentOpt.textContent = llm ? 'LLM-led' : 'LLM-led — needs a model key on this instance';
+    if (driverSel.value === 'agent' && !llm) driverSel.value = 'auto';
+    driverSel.disabled = !runIn.checked;
+    driverRow.classList.toggle('is-off', !runIn.checked);
+    const led = driverSel.value === 'agent' || (driverSel.value === 'auto' && llm);
+    driverNote.textContent = !runIn.checked ? ''
+      : driverSel.value === 'pipeline'
+        ? 'a fixed order: anchors → name search → handle sweep → profile enrichment → identity scoring → pivots'
+        : led
+          ? 'the model reads what is known and chooses each next lookup — searches, pages, handle sweeps — until it is done or its budget runs out (14 turns, 10 searches at most). The subject\'s name, identifiers and what is found go to the model provider'
+          : 'no model key on this instance, so the ordered steps run: derive handles from the name, sweep them, read each profile, score which accounts are really this person';
+  };
+  runIn.addEventListener('change', explainDriver);
+  driverSel.addEventListener('change', explainDriver);
+  explainDriver();
+  const stopCaps = onCapsChange(() => { if (!driverRow.isConnected) stopCaps(); else explainDriver(); });
   const submitBtn = h('button', { class: 'btn btn-primary', type: 'submit' }, '◈ record subject') as HTMLButtonElement;
   const cancelBtn = h('button', { class: 'btn', type: 'button' }, 'cancel');
 
@@ -99,8 +139,8 @@ export function openIntakeModal(opts: IntakeOptions): void {
     field('notes', notesTa),
     h('div', { class: 'intake-foot' },
       h('label', { class: 'intake-run' }, runIn,
-        h('span', null, 'run the investigation now ',
-          h('span', { class: 'muted small' }, '— derive handles from the name, sweep them, read each profile, score which accounts are really this person, then draw the connections'))),
+        h('span', null, 'run the investigation now')),
+      driverRow,
       h('div', { class: 'row row-end gap8' }, cancelBtn, submitBtn),
     ),
   );
@@ -123,6 +163,7 @@ export function openIntakeModal(opts: IntakeOptions): void {
       return;
     }
     body.run = runIn.checked;
+    if (runIn.checked) body.driver = driverSel.value as IntakeDriver;
     const caseName = caseIn?.value.trim() || name || body.usernames?.[0] || body.emails?.[0] || body.phones?.[0] || 'subject';
     submitBtn.disabled = true;
     submitBtn.textContent = '⠋ recording…';

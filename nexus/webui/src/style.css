@@ -1813,6 +1813,10 @@ a.cov-url:hover { text-decoration: underline; }
 .intake-run { display: flex; align-items: flex-start; gap: 8px; line-height: 1.5; cursor: pointer; }
 .intake-run input { margin-top: 3px; }
 .intake-rail-btn { margin-bottom: 8px; }
+.intake-driver { display: flex; align-items: center; flex-wrap: wrap; gap: 3px 8px; margin: -4px 0 0 22px; line-height: 1.5; }
+.intake-driver .input-sm { width: auto; }
+.intake-driver-note { flex: 1 1 100%; }
+.intake-driver.is-off { opacity: 0.55; }
 .batch-row-kind { font-size: 10px; margin-left: auto; }
 .batch-row.st-skipped .dot { background: var(--faint); opacity: 0.4; }
 .batch-row.st-skipped { opacity: 0.6; }

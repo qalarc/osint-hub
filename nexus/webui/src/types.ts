@@ -27,7 +27,7 @@ export const EVIDENCE_KINDS: readonly string[] = [
   'flowsint_enricher', 'openplanter_finding', 'manual',
 ];
 
-export type ConnectorName = 'hub' | 'flowsint' | 'openplanter' | 'archon' | 'laya';
+export type ConnectorName = 'hub' | 'flowsint' | 'openplanter' | 'archon' | 'laya' | 'llm';
 export type ConnectorState = 'up' | 'down' | 'unset';
 export type TaskStatus = 'queued' | 'running' | 'done' | 'error';
 

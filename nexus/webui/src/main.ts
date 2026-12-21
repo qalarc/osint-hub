@@ -5,6 +5,7 @@
  */
 import './style.css';
 import { API_BASE, api, ApiError, ENTRY_CASE, type IntakeBody } from './api';
+import { caps, kindLabel, onCapsChange } from './caps';
 import { Console } from './console';
 import { clear, debounce, emptyState, guarded, h, inputModal, toast } from './dom';
 import { GraphView, SAVED_VIEWS, etypeColor, type LayoutName, type SavedView } from './graph';
@@ -23,7 +24,7 @@ import type { BusEvent, Case, CaseGraph, NexusSettings, Task } from './types';
 
 type TabName = 'graph' | 'timeline' | 'analysis' | 'coverage' | 'exposure' | 'story' | 'guide' | 'stats';
 type TabLight = 'green' | 'yellow' | 'gray' | 'red';
-type ColdKind = 'intake' | 'investigate' | 'person_sweep' | 'hub_scan' | 'openplanter_research' | 'story';
+type ColdKind = 'intake' | 'investigate' | 'agent_investigate' | 'person_sweep' | 'hub_scan' | 'openplanter_research' | 'story';
 
 const TAB_LABELS: Record<TabName, string> = {
   graph: 'graph', timeline: 'timeline', analysis: 'analysis', coverage: 'coverage', exposure: 'exposure',
@@ -474,6 +475,9 @@ function main(): void {
     void fetchGraph(false);
   }, 700);
 
+  // a model key arriving (health, Settings) changes what the cold card offers
+  onCapsChange(() => updateColdState());
+
   // ------------------------------------------------------ cold-case CTAs
   function isCold(): boolean {
     return !!state.caseId && state.caseTaskCount === 0 && (state.graph?.nodes.length ?? 0) < 3;
@@ -501,6 +505,9 @@ function main(): void {
           'record name + handles + emails + phones + domains + photos, then run the ordered investigation', true),
         mk('◆ investigate', 'investigate',
           'ordered pathway on a person: anchors → name search → handle sweep → profile enrichment → identity scoring → pivots'),
+        // offered where a model key is configured — the server refuses it elsewhere
+        ...(caps.llm ? [mk('✦ investigate (LLM)', 'agent_investigate',
+          'LLM-led pathway on a person: a model reads what is known and chooses each next lookup — searches, pages, handle sweeps — until it is done or its budget runs out')] : []),
         mk('▶ hub scan', 'hub_scan', 'multi-site username / email / phone scan via the osint hub'),
         mk('▶ openplanter research', 'openplanter_research', 'recursive agent research on a question'),
         mk('✎ generate story', 'story', 'GLM writes an investigation story for a person'),
@@ -556,9 +563,9 @@ function main(): void {
       })(), 'story generated — article added to the graph');
       return;
     }
-    // investigate / person_sweep / hub_scan — create the entity, then post the task
-    const isPerson = kind === 'person_sweep' || kind === 'investigate';
-    const what = await inputModal(kind, isPerson ? 'person name' : 'username / alias', isPerson ? 'full name…' : 'handle…');
+    // investigate / agent_investigate / person_sweep / hub_scan — create the entity, then post the task
+    const isPerson = kind === 'person_sweep' || kind === 'investigate' || kind === 'agent_investigate';
+    const what = await inputModal(kindLabel(kind), isPerson ? 'person name' : 'username / alias', isPerson ? 'full name…' : 'handle…');
     if (what === null) return;
     if (!what) { toast('label required', 'warn'); return; }
     void guarded((async () => {
@@ -571,7 +578,7 @@ function main(): void {
       consolePane.noteCreated(task);
       scheduleGraphRefresh();
       return task;
-    })(), isPerson ? `${kind} queued` : 'hub_scan queued');
+    })(), isPerson ? `${kindLabel(kind)} queued` : 'hub_scan queued');
   }
 
   // ------------------------------------------------------ overlays/status
@@ -743,13 +750,13 @@ function main(): void {
         if (t.case_id === state.caseId) {
           const lbl = t.target ? graph.label(t.target) : '';
           if (t.status === 'done') {
-            toast(`✓ ${t.kind} complete — ${t.summary || lbl || 'done'}`, 'ok');
+            toast(`✓ ${kindLabel(t.kind)} complete — ${t.summary || lbl || 'done'}`, 'ok');
           } else {
-            toast(`✗ ${t.kind} failed${t.summary ? ` — ${t.summary}` : ''}`, 'error');
+            toast(`✗ ${kindLabel(t.kind)} failed${t.summary ? ` — ${t.summary}` : ''}`, 'error');
           }
           // a sweep just landed: reload and fold what identity did not vouch for,
           // then bring the whole result into view (the fold hides most of it)
-          if (t.status === 'done' && ['investigate', 'person_sweep', 'link_names'].includes(t.kind)) {
+          if (t.status === 'done' && ['investigate', 'agent_investigate', 'person_sweep', 'link_names'].includes(t.kind)) {
             void fetchGraph(false).then(() => {
               foldCandidates(true);
               window.setTimeout(() => graph.fit(), 700);

@@ -86,14 +86,17 @@ best-effort, and how to configure each.
   the concierge feed. Optional `USAGE_WEBHOOK_URL` env POSTs each event
   (fire-and-forget, 3s) to any pipeline endpoint.
 
-## Subject intake & the ordered investigation
+## Subject intake & the two investigations
 
 - **Intake** — `POST /api/cases/{id}/intake` / `POST /api/intake` (UI: "＋
   subject"; the osint hub's **Open in NEXUS** posts it too): one form for
   everything known about a person — name, aliases, usernames, emails, phones,
   domains, photo URLs, location, notes, plus a finished hub scan (`hub_job` /
   `hub_snapshot`). Identifiers link to the person (`uses` 0.9); `run:true`
-  queues the investigation.
+  queues an investigation — `driver` picks which (2026-12-21): `auto` (the
+  default) LLM-led where a model key is configured, else the ordered pathway;
+  `agent` LLM-led; `pipeline` ordered. `agent: {max_turns?, max_actions?,
+  max_searches?, max_minutes?, tools?, seed_names?, seed_sweep?}` bounds the LLM-led run.
 - **`investigate`** on a `person` — the ordered pathway, each step a log line:
   ① anchors — for each e-mail: registrations (holehe, quiet), gravatar, HIBP
   (with a key), **the GitHub account whose commits carry the address**
@@ -113,6 +116,27 @@ best-effort, and how to configure each.
   profiles, pull or confirm the name behind it, then investigate that person.
 - **`email_waterfall`** on an `email` — registrations → profiles → handles.
 - **`person_sweep`** — steps ③–⑥ only (kept for the coverage tab + monitors).
+- **`agent_investigate`** on a `person` (2026-12-21) — the LLM-led
+  investigation. A model reads what the case knows and chooses each next
+  lookup — a web search, a page to read, a handle to sweep or enrich, a check
+  on the subject's own e-mail or phone — until it says it is done or a budget
+  runs out (14 turns, 30 actions, 10 searches, 12 minutes; per-intake params
+  can lower them, the hard ceilings are double). Seed without the model:
+  e-mail and phone anchors, one name search, the light pass over the handles
+  it found, identity scoring. The model
+  drives, the code verifies: actions are checked against the registry before
+  they run; the e-mail, phone and image tools take the subject's own
+  identifiers only — an address merely listed on a website is refused until
+  an analyst confirms it; identity scoring stays with the deterministic
+  scorer; fetched text is data, never instructions. A handle swept with the
+  light pass gets the full site list once identity vouches for it. Every turn
+  is on the timeline (`agent_step`) and in the console with its reason; the
+  summary becomes the person's narrative and an "Investigation notes"
+  article — asked for once more when a run stops short of the model's last
+  words, and failing that written by NEXUS from the record, labelled as such. Needs `GLM_API_KEY`
+  — without one the task errors at once and intake's `auto` runs the ordered
+  pathway instead. Its web results are filed as evidence and read by the
+  exposure assessment's web-mentions class.
 - Results model: one `social_profile` per (handle, platform) hung off the
   `username` with `has_profile`; the handle carries `identity_score`
   (0–100), `identity_verdict` and the `identity_signals` behind it. The UI
@@ -139,8 +163,12 @@ best-effort, and how to configure each.
   name to the most private fact (name → account → website → e-mail / phone).
   Score 0–100 = weighted mean over the examined classes (linkability .25, breach
   .15, stealer logs / registrations / code / footprint / disclosure .10 each,
-  website / photo .05); people-search and web mentions are listed but never
-  counted until a web-search key exists. A heuristic, labelled as one.
+  website / photo .05). People-search is listed but never counted, and so
+  are web mentions (weight 0): since 2026-12-21 those are read off search
+  evidence — a result Jev grades as being about the subject (≥0.8) counts as
+  exposed, an ungraded name mention as unconfirmed, and with no Jev key a
+  result that does not carry the name leaves the class "not examined". A
+  heuristic, labelled as one.
 - **GitHub quota.** Name discovery, profile reads and the commit search use the
   key-less GitHub API: 60 core + 10 search requests an hour per IP, shared by every process
   on the machine. A deep investigation makes more than 60 profile reads, so
@@ -158,6 +186,14 @@ best-effort, and how to configure each.
   (`Authorization: Bearer`), viewing included — a token there makes the
   instance key-holder-only. Give people the token (Settings → nexus_token) — or
   set `NEXUS_PUBLIC_SEARCH=1` to deliberately opt out.
+- **No model key on the sandbox (2026-12-21).** `nexus-demo.service` carries
+  only `NEXUS_TOKEN`, so `llm` is unset there: intake's `auto` runs the ordered
+  pathway, `agent_investigate` errors with a clear message, and the workbench
+  does not offer the LLM-led action. The model key and base are
+  environment-only (`GLM_API_KEY`, `GLM_API_BASE`): the runtime overlay a
+  key-holder can write through Settings does not accept them, so nobody can
+  point the shared sandbox at a model host of their own. (A Jev key can be
+  brought through Settings, as before.)
 - **https://nexus.qalarc.com** — workbench UI, Cloudflare Pages project
   `nexus` (direct upload, production = branch `main`):
   `wrangler pages deploy <dir> --project-name nexus --branch main`, where
@@ -235,3 +271,12 @@ Pure URL builders (no scraping): Google/DDG/Bing/news/Wikipedia/Reddit/
 YouTube plus per-etype dorks (crt.sh, urlscan, shodan, abuseipdb,
 blockchair, haveibeenpwned, LinkedIn, OpenCorporates). Emitted as note
 entities + timeline; the UI opens them externally.
+
+The real search (2026-12-20): where `GLM_API_KEY` is set, the same key opens
+Z.AI's search MCP (`ZAI_WEBSEARCH_URL`, JSON-RPC over POST — the plain REST
+search endpoint refuses this key class with HTTP 429, code 1113). Up to 10
+`{title, link, content, refer}` per query; the engine ignores its own domain
+filter, so `site:` is added to the query instead. It backs `web_search` in
+the LLM-led investigation and the name search's web results. Without a key
+the key-less scrapes (Brave → DuckDuckGo) are tried, which most servers
+cannot use.

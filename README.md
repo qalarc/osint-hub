@@ -7,7 +7,10 @@ Two layers, one investigation stack:
 - **NEXUS investigation workbench** (`nexus/`) — graph-first case management
   that consumes the hub (and flowsint, OpenPlanter, archon, laya, jev) to
   link entities, find connections, and produce evidence-backed dossiers and
-  article briefs. See `nexus/docs/ARCHITECTURE.md`.
+  article briefs. See `nexus/docs/ARCHITECTURE.md`. Subject intake queues an
+  investigation: **LLM-led** where the instance has a model key (`GLM_API_KEY`
+  — a model reads what is known and chooses each next lookup, within budgets
+  and rules fixed in code), otherwise the ordered pathway.
 
 ```
 NEXUS quickstart:

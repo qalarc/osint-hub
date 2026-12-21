@@ -10,7 +10,7 @@ import { createServer } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
-import { reqLog, closeStub } from './stub-server.mjs';
+import { CASE_ID, reqLog, closeStub } from './stub-server.mjs';
 
 const STUB_PORT = Number(process.env.STUB_PORT ?? 8799);
 const BASE = `http://127.0.0.1:${STUB_PORT}`;
@@ -388,12 +388,54 @@ async function run() {
   check('monitor: seeded monitor shows "new hits last run: 3"', watched.includes('new hits last run: 3'), watched.slice(0, 120));
 
   await evaljs(`__nexus.navigate('e-person')`);
-  await waitFor(`!!document.querySelector('.monitor-field button')`, 'person monitor field');
+  await waitFor(`document.querySelector('.monitor-field button')?.textContent.includes('watch for changes')`, 'person monitor toggle');
   await clickWhen('.monitor-field button');
   await waitFor(`document.querySelector('.monitor-field')?.textContent.includes('watching — every 24h')`, 'person watching');
   const personPost = reqBodyLast('/api/cases/c-smoke/monitors', 'POST');
-  check('monitor: person → kind investigate (the ordered pathway)', personPost?.entity_id === 'e-person' && personPost?.kind === 'investigate',
+  // the server schedules person_sweep and hub_scan only (routes.rs create_monitor)
+  check('monitor: person → kind person_sweep (what the server schedules)', personPost?.entity_id === 'e-person' && personPost?.kind === 'person_sweep',
     JSON.stringify(personPost));
+
+  // ------------------------------------------- F2. intake driver + the LLM-led action
+  // the stub starts without a model key (llm: unset): LLM-led is explained, not offered
+  const DRV = 'select[aria-label="who drives the investigation"]';
+  await evaljs(`__nexus.openIntake()`);
+  await waitFor(`!!document.querySelector('${DRV}')`, 'intake driver select');
+  check('intake: driver defaults to automatic', (await evaljs(`document.querySelector('${DRV}').value`)) === 'auto');
+  check('intake: LLM-led is not selectable without a model key, and says why',
+    (await evaljs(`(() => { const o = [...document.querySelector('${DRV}').options].find((x) => x.value === 'agent'); return !!o && o.disabled && o.textContent.includes('needs a model key'); })()`)) === true);
+  const driverNote = await textOf('.intake-driver-note');
+  check('intake: the note says which investigation runs', driverNote.includes('no model key on this instance'), driverNote.slice(0, 80));
+  await setVal(DRV, 'pipeline');
+  check('intake: ordered steps explained', (await textOf('.intake-driver-note')).includes('fixed order'));
+  await setVal('.intake-form input[aria-label="subject name"]', 'Alexei Brown', 'input');
+  await click('.intake-form button[type="submit"]');
+  await waitFor(`!document.querySelector('.intake-form')`, 'intake modal closes');
+  const intakePost = reqBodyLast(`/api/cases/${CASE_ID}/intake`, 'POST');
+  check('intake: the driver choice is posted with the subject',
+    intakePost?.driver === 'pipeline' && intakePost?.name === 'Alexei Brown' && intakePost?.run === true, JSON.stringify(intakePost));
+
+  // a model key arrives (the rail's health refresh): the person is offered the LLM-led action
+  const setLlm = (state) => fetch(`${BASE}/api/_stub/llm`, {
+    method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ state }),
+  });
+  const llmBtns = `[...document.querySelectorAll('.actions-grid button')].filter((b) => b.textContent === '✦ investigate (LLM)')`;
+  await evaljs(`__nexus.navigate('e-person')`);
+  await waitFor(`${llmBtns}.length === 1`, 'person actions'); // the person's own inspector, not the one before it
+  check('person: no LLM-led action without a model key', (await evaljs(`${llmBtns}.length === 1 && ${llmBtns}.every((b) => b.style.display === 'none')`)) === true);
+  await setLlm('up');
+  await click('button[title="refresh health"]');
+  await waitFor(`${llmBtns}.some((b) => b.style.display !== 'none')`, 'LLM-led action offered');
+  check('person: the LLM-led action appears once a model key is configured', true);
+  await clickText('.actions-grid button', 'investigate (LLM)');
+  await sleep(300);
+  const agentPost = reqBodyLast(`/api/cases/${CASE_ID}/tasks`, 'POST');
+  check('person: ✦ investigate (LLM) queues agent_investigate on the person',
+    agentPost?.kind === 'agent_investigate' && agentPost?.target === 'e-person', JSON.stringify(agentPost));
+  await setLlm('unset');
+  await click('button[title="refresh health"]');
+  await waitFor(`${llmBtns}.every((b) => b.style.display === 'none')`, 'LLM-led action withdrawn');
+  check('person: the LLM-led action is withdrawn when the key is gone', true);
 
   // ---------------------------------------------------------------- G. breach panel
   await evaljs(`__nexus.navigate('e-email')`);

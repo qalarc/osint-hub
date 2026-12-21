@@ -112,6 +112,7 @@ const monitors = [
 let monitorSeq = 1;
 
 export const reqLog = []; // { method, path, body }
+let llmState = 'unset'; // what /api/health says about a model key — the suite flips it via POST /api/_stub/llm
 
 // ---------------------------------------------------------------- server
 const MIME = {
@@ -173,7 +174,11 @@ const server = http.createServer(async (req, res) => {
   }
 
   // ---------------------------------------------------------------- api
-  if (p === '/api/health') return json(res, 200, { ok: true, version: 'stub-round6', connectors: { hub: 'up', flowsint: 'up', openplanter: 'up', archon: 'up', laya: 'up' } });
+  if (p === '/api/_stub/llm' && req.method === 'POST') {
+    llmState = body?.state === 'up' ? 'up' : 'unset';
+    return json(res, 200, { ok: true, llm: llmState });
+  }
+  if (p === '/api/health') return json(res, 200, { ok: true, version: 'stub-round6', connectors: { hub: 'up', flowsint: 'up', openplanter: 'up', archon: 'up', laya: 'up', llm: llmState } });
   if (p === '/api/cases' && req.method === 'GET') return json(res, 200, { cases: [CASE] });
   if (p === `/api/cases/${CASE_ID}`) return json(res, 200, { case: CASE, stats: { entities: NODES.length, relations: EDGES.length, evidence: 0, tasks: 0 } });
   if (p === `/api/cases/${CASE_ID}/graph`) return json(res, 200, GRAPH);
@@ -211,6 +216,10 @@ const server = http.createServer(async (req, res) => {
     }
     if (rows.length === 0) skipped = 1;
     return json(res, 200, { queued: rows.length, rows, skipped });
+  }
+  if (p === `/api/cases/${CASE_ID}/intake` && req.method === 'POST') {
+    // the subject is recorded; a run queues a task on the person
+    return json(res, 201, { person: { id: 'e-person', label: String(body?.name ?? '') }, entities: [], task_id: body?.run ? 'task-intake' : null, note: 'recorded' });
   }
   if (p === `/api/cases/${CASE_ID}/dossier.csv`) {
     res.writeHead(200, { 'content-type': 'text/csv' });

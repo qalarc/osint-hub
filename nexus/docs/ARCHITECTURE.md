@@ -47,7 +47,10 @@
    phone/holehe/revimg via the qalarc hub job API), flowsint
    enrichers (subdomains, WHOIS, ASN, breaches, crypto), OpenPlanter
    recursive agent research (workspace artifacts → documents → candidate
-   entities), archon canon grounding.
+   entities), archon canon grounding — ordered as `investigate`, or LLM-led
+   as `agent_investigate` where a model key is configured (a model reads
+   what the case knows and chooses each next lookup; budgets, policy and
+   identity scoring stay in code).
 3. **Link** — every hit is normalized, deduped, attached with provenance
    (source tool, URL, confidence). Merge decisions in the fuzzy gray band go
    through the calibrated `same_entity?` gate.
