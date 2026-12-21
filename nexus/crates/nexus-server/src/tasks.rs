@@ -187,6 +187,12 @@ pub async fn run_task_public(state: Arc<AppState>, rec: Arc<TaskRec>) {
     run_task(state, rec).await;
 }
 
+/// A long task — minutes, not seconds — gets its own lane, so it never
+/// holds a slot a scan is waiting for.
+pub fn is_long(kind: &str) -> bool {
+    kind == "agent_investigate"
+}
+
 async fn run_task(state: Arc<AppState>, rec: Arc<TaskRec>) {
     *rec.status.lock().unwrap() = "running".into();
     state.bus.emit("task_update", &rec.case_id);
@@ -203,6 +209,7 @@ async fn run_task(state: Arc<AppState>, rec: Arc<TaskRec>) {
     let outcome: Result<(String, crate::connectors::IngestCounts), String> = match kind {
         "hub_scan" => run_hub_scan(&state, &cfg, &rec, target.as_ref()).await,
         "investigate" => run_investigate(&state, &cfg, &rec, target.as_ref()).await,
+        "agent_investigate" => crate::agent::run(&state, &cfg, &rec, target.as_ref()).await,
         "link_names" => run_link_names(&state, &cfg, &rec, target.as_ref()).await,
         "person_sweep" => run_person_sweep(&state, &cfg, &rec, target.as_ref()).await,
         "email_waterfall" => run_email_waterfall(&state, &cfg, &rec, target.as_ref()).await,
@@ -257,7 +264,7 @@ fn source_for(origin: &str) -> &'static str {
 
 /// Find-or-create an identifier entity of the person and link it to them. An
 /// existing origin is never overwritten — an analyst-supplied one stays supplied.
-fn ensure_identifier(
+pub(crate) fn ensure_identifier(
     state: &Arc<AppState>,
     case_id: &str,
     person: &nexus_core::Entity,
@@ -320,7 +327,7 @@ fn ensure_identifier(
     Ok(ent)
 }
 
-fn ensure_handle(
+pub(crate) fn ensure_handle(
     state: &Arc<AppState>,
     case_id: &str,
     person: &nexus_core::Entity,
@@ -336,7 +343,7 @@ fn ensure_handle(
 /// sources — a name-search note, a pivot — says nothing about a sweep. A
 /// numbered profile (Stack Exchange) is marked `no_sweep`: its slug is a
 /// display name, not a username.
-fn already_swept(store: &Store, handle: &nexus_core::Entity) -> bool {
+pub(crate) fn already_swept(store: &Store, handle: &nexus_core::Entity) -> bool {
     if handle.data.get("swept_at").is_some() || handle.data.get("no_sweep").is_some() {
         return true;
     }
@@ -353,7 +360,7 @@ fn already_swept(store: &Store, handle: &nexus_core::Entity) -> bool {
 }
 
 /// Who vouched for this handle? Nobody → it is a guess and gets the fast pass.
-fn vouched(handle: &nexus_core::Entity) -> bool {
+pub(crate) fn vouched(handle: &nexus_core::Entity) -> bool {
     matches!(crate::connectors::identity::origin_of(handle), "provided" | "linked")
         || handle.data.get("name_match").and_then(|m| m.as_bool()) == Some(true)
 }
@@ -412,7 +419,7 @@ fn name_hit_profile(
 
 /// Sweep handles through the hub, two at a time (the hub's own concurrency).
 /// → (counts, swept, skipped-as-already-swept).
-async fn sweep_handles(
+pub(crate) async fn sweep_handles(
     state: &Arc<AppState>,
     cfg: &crate::config::ConnectorCfg,
     rec: &Arc<TaskRec>,
@@ -631,7 +638,7 @@ fn link_linked(
 /// analyst, by a link or by a name-search match; already scored likely; or —
 /// what the scorer counts +30 — its own profile publishes the name (which
 /// enrichment may have read long after the search that found it).
-fn is_subject(g: &nexus_core::Graph, person: &nexus_core::Entity, h: &nexus_core::Entity) -> bool {
+pub(crate) fn is_subject(g: &nexus_core::Graph, person: &nexus_core::Entity, h: &nexus_core::Entity) -> bool {
     if vouched(h) || h.data.get("identity_verdict").and_then(Value::as_str) == Some("likely-match") {
         return true;
     }
@@ -741,7 +748,7 @@ fn link_profile_facts(
 /// subject's because their own profile points at it; when the site itself
 /// names somebody else, what it lists is taken as a guess, not a link.
 /// → (accounts created, handles that have not been swept).
-async fn website_pivot(
+pub(crate) async fn website_pivot(
     state: &Arc<AppState>,
     rec: &Arc<TaskRec>,
     person: &nexus_core::Entity,
@@ -909,7 +916,7 @@ async fn website_pivot(
 }
 
 /// Enrich the best profiles of each handle and link what they reveal.
-async fn enrich_and_link(state: &Arc<AppState>, rec: &Arc<TaskRec>, handles: &[nexus_core::Entity]) -> usize {
+pub(crate) async fn enrich_and_link(state: &Arc<AppState>, rec: &Arc<TaskRec>, handles: &[nexus_core::Entity]) -> usize {
     use crate::connectors::enrich;
     let store = &state.store;
     let mut enriched = 0usize;
@@ -986,7 +993,7 @@ async fn enrich_and_link(state: &Arc<AppState>, rec: &Arc<TaskRec>, handles: &[n
 }
 
 /// Score every handle of the person, write it back, flag collision profiles.
-fn correlate(state: &Arc<AppState>, rec: &Arc<TaskRec>, person: &nexus_core::Entity) -> Option<crate::connectors::identity::Scored> {
+pub(crate) fn correlate(state: &Arc<AppState>, rec: &Arc<TaskRec>, person: &nexus_core::Entity) -> Option<crate::connectors::identity::Scored> {
     use crate::connectors::identity;
     let store = &state.store;
     let g = nexus_core::load_graph(store, &rec.case_id).ok()?;
@@ -1055,7 +1062,7 @@ fn correlate(state: &Arc<AppState>, rec: &Arc<TaskRec>, person: &nexus_core::Ent
 
 /// "Different points" — one pivot note per person: the name dorks, plus for
 /// every plausible handle its profiles, exact-URL searches and avatar lookups.
-fn write_pivots(state: &Arc<AppState>, rec: &Arc<TaskRec>, person: &nexus_core::Entity, scored: &[crate::connectors::identity::Scored]) -> usize {
+pub(crate) fn write_pivots(state: &Arc<AppState>, rec: &Arc<TaskRec>, person: &nexus_core::Entity, scored: &[crate::connectors::identity::Scored]) -> usize {
     let store = &state.store;
     let Ok(g) = nexus_core::load_graph(store, &rec.case_id) else { return 0 };
     let google = |q: String| format!("https://www.google.com/search?q={}", crate::connectors::person::urlencode(&q));
@@ -1222,50 +1229,11 @@ async fn run_investigate(
     let mut discovered: Vec<nexus_core::Entity> = Vec::new();
     if !skip_names {
         log_line(rec, "info", "2/7 name discovery — who publishes this name (GitHub, Bluesky, Mastodon, Stack Overflow, Codeberg, web)");
-        let (hits, notes) = crate::connectors::namesearch::search(&state.http, &name).await;
+        let (hits, notes) = crate::connectors::namesearch::search(&state.http, cfg, &name).await;
         for note in notes {
             log_line(rec, "info", &format!("  {note}"));
         }
-        for hit in &hits {
-            let matched = hit.display_name.as_deref().is_some_and(|d| {
-                crate::connectors::enrich::looks_like_person(d) && crate::connectors::enrich::same_person_name(d, &name)
-            });
-                    let mut extra = json!({"name_match": matched, "found_display_name": hit.display_name, "found_platform": hit.platform});
-                    if !hit.swept() {
-                        extra["no_sweep"] = json!(format!("{} profiles are numbered — the slug is a display name", hit.platform));
-                    }
-                    match ensure_handle(state, &rec.case_id, person, &hit.handle, "name_search", extra) {
-                        Ok(h) => {
-                            // a numbered profile's address is its own; every other hit's is built from the handle
-                            let url = hit.url.clone().or_else(|| crate::connectors::namesearch::profile_url(&hit.platform, &hit.handle)).unwrap_or_default();
-                    let shown = hit.display_name.as_deref().unwrap_or("—");
-                    // the hit is itself a profile — draw it now, before any sweep
-                    if !url.is_empty() {
-                        if let Err(e) = name_hit_profile(state, &rec.case_id, &h, hit, &url, matched) {
-                            log_line(rec, "warn", &format!("  {}: profile node: {e}", hit.handle));
-                        }
-                    }
-                    let _ = state.store.add_evidence(
-                        nexus_core::NewEvidence::new(&rec.case_id, &h.id, "tool_result")
-                            .with_title(format!("name search: {} user “{}” ({shown})", hit.platform, hit.handle))
-                            .with_url(&url)
-                            // what was known at search time — not a verdict on the handle
-                            .with_snippet(match (&hit.display_name, matched) {
-                                (Some(_), true) => String::from("display name matches the subject"),
-                                (Some(_), false) => String::from("display name is not the subject's"),
-                                (None, _) => String::from("no display name read at search time"),
-                            })
-                            .with_raw(json!({"source": hit.source, "platform": hit.platform, "display_name": hit.display_name}))
-                            .with_confidence(if matched { 0.8 } else { 0.4 }),
-                    );
-                    if matched {
-                        log_line(rec, "info", &format!("  “{}” on {} publishes the name “{shown}”", hit.handle, hit.platform));
-                    }
-                    discovered.push(h);
-                }
-                Err(e) => log_line(rec, "warn", &format!("  {}: {e}", hit.handle)),
-            }
-        }
+        discovered = name_discovery(state, rec, person, &name, &hits);
         log_line(rec, "info", &format!("  {} handle(s) discovered by name", discovered.len()));
     } else {
         log_line(rec, "info", "2/7 name discovery — skipped");
@@ -1351,6 +1319,60 @@ async fn run_investigate(
     ))
 }
 
+/// Handles discovered by searching the name: one handle entity per hit, hung
+/// off the person, each with the profile the search itself returned. Nothing
+/// here is a verdict on the handle — that is identity's to give, later.
+pub(crate) fn name_discovery(
+    state: &Arc<AppState>,
+    rec: &Arc<TaskRec>,
+    person: &nexus_core::Entity,
+    name: &str,
+    hits: &[crate::connectors::namesearch::NameHit],
+) -> Vec<nexus_core::Entity> {
+    let mut discovered: Vec<nexus_core::Entity> = Vec::new();
+    for hit in hits {
+        let matched = hit.display_name.as_deref().is_some_and(|d| {
+            crate::connectors::enrich::looks_like_person(d) && crate::connectors::enrich::same_person_name(d, name)
+        });
+        let mut extra = json!({"name_match": matched, "found_display_name": hit.display_name, "found_platform": hit.platform});
+        if !hit.swept() {
+            extra["no_sweep"] = json!(format!("{} profiles are numbered — the slug is a display name", hit.platform));
+        }
+        match ensure_handle(state, &rec.case_id, person, &hit.handle, "name_search", extra) {
+            Ok(h) => {
+                // a numbered profile's address is its own; every other hit's is built from the handle
+                let url = hit.url.clone().or_else(|| crate::connectors::namesearch::profile_url(&hit.platform, &hit.handle)).unwrap_or_default();
+                let shown = hit.display_name.as_deref().unwrap_or("—");
+                // the hit is itself a profile — draw it now, before any sweep
+                if !url.is_empty() {
+                    if let Err(e) = name_hit_profile(state, &rec.case_id, &h, hit, &url, matched) {
+                        log_line(rec, "warn", &format!("  {}: profile node: {e}", hit.handle));
+                    }
+                }
+                let _ = state.store.add_evidence(
+                    nexus_core::NewEvidence::new(&rec.case_id, &h.id, "tool_result")
+                        .with_title(format!("name search: {} user “{}” ({shown})", hit.platform, hit.handle))
+                        .with_url(&url)
+                        // what was known at search time — not a verdict on the handle
+                        .with_snippet(match (&hit.display_name, matched) {
+                            (Some(_), true) => String::from("display name matches the subject"),
+                            (Some(_), false) => String::from("display name is not the subject's"),
+                            (None, _) => String::from("no display name read at search time"),
+                        })
+                        .with_raw(json!({"source": hit.source, "platform": hit.platform, "display_name": hit.display_name}))
+                        .with_confidence(if matched { 0.8 } else { 0.4 }),
+                );
+                if matched {
+                    log_line(rec, "info", &format!("  “{}” on {} publishes the name “{shown}”", hit.handle, hit.platform));
+                }
+                discovered.push(h);
+            }
+            Err(e) => log_line(rec, "warn", &format!("  {}: {e}", hit.handle)),
+        }
+    }
+    discovered
+}
+
 // ───────────────────────────────────────────────────── link names ─────
 
 /// Handle-first pathway (the hub hands over a username): sweep the handle if
@@ -1405,17 +1427,17 @@ async fn run_link_names(
 /// commits carry the address, infostealer logs, HIBP breaches.
 /// → (registration platforms, gravatar-linked platforms, GitHub logins)
 #[derive(Default)]
-struct AnchorOut {
-    registrations: Vec<String>,
-    gravatar_accounts: Vec<String>,
+pub(crate) struct AnchorOut {
+    pub(crate) registrations: Vec<String>,
+    pub(crate) gravatar_accounts: Vec<String>,
     /// GitHub logins whose commits carry the address.
-    github_accounts: Vec<String>,
+    pub(crate) github_accounts: Vec<String>,
     /// Infected machines in stealer logs that carried the address.
-    stealer_devices: usize,
-    evidence: usize,
+    pub(crate) stealer_devices: usize,
+    pub(crate) evidence: usize,
 }
 
-async fn email_anchor(
+pub(crate) async fn email_anchor(
     state: &Arc<AppState>,
     cfg: &crate::config::ConnectorCfg,
     rec: &Arc<TaskRec>,

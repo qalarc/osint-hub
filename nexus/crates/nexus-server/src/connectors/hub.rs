@@ -609,7 +609,32 @@ pub async fn scan_and_ingest(
         }
     }
 
-    ingest_job(store, case_id, target, &job, &flags, &mut log)
+    let out = ingest_job(store, case_id, target, &job, &flags, &mut log);
+    // which pass swept a handle is worth keeping: a light pass (nobody had
+    // vouched for it yet) is worth the full site list once somebody does
+    if kind == "username" {
+        if let Some(t) = target {
+            stamp_pass(store, t, fast);
+        }
+    }
+    out
+}
+
+/// `swept_fast` on a handle: set by a light pass, cleared by a full one.
+fn stamp_pass(store: &Store, handle: &nexus_core::Entity, fast: bool) {
+    let Ok(Some(fresh)) = store.get_entity(&handle.id) else { return };
+    let mut data = fresh.data.clone();
+    let Some(o) = data.as_object_mut() else { return };
+    if fast {
+        o.insert("swept_fast".into(), json!(true));
+    } else {
+        o.remove("swept_fast");
+    }
+    // a sweep that ran is a result, even where the hub had nothing to say
+    o.entry(String::from("swept_at")).or_insert_with(|| json!(nexus_core::now_iso()));
+    let _ = store.update_entity(&handle.id, nexus_core::EntityPatch {
+        label: None, data: Some(data), pinned: None, confidence: None,
+    });
 }
 
 /// Ingest a finished hub job snapshot (live scan or an imported job).
@@ -726,7 +751,7 @@ fn subject_entity(
 }
 
 /// Evidence once per (subject, url, title) — rescans must not pile up rows.
-fn add_evidence_once(
+pub(crate) fn add_evidence_once(
     store: &Store,
     case_id: &str,
     subject: &str,
@@ -1044,10 +1069,14 @@ fn ingest_phone(
             counts.evidence += 1;
         }
     }
-    if !registrations.is_empty() {
-        if let Some(obj) = data.as_object_mut() {
+    if let Some(obj) = data.as_object_mut() {
+        if !registrations.is_empty() {
             obj.insert("registrations".into(), json!(registrations));
         }
+        // the scan ran: stamp it, as an e-mail or image scan does, so "checked"
+        // is never read back as "never checked"
+        obj.insert("scanned_at".into(), json!(nexus_core::now_iso()));
+        obj.insert("scan_job".into(), json!(job.id));
     }
     let _ = store.update_entity(&phone.id, nexus_core::EntityPatch {
         label: None, data: Some(data), pinned: None, confidence: None,

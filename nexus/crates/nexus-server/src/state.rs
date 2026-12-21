@@ -106,12 +106,24 @@ pub async fn init_state(cfg: Config) -> Arc<AppState> {
         tokio::spawn(async move { crate::monitors::scheduler(st).await; });
     }
 
-    // task dispatcher: up to 2 connector tasks run concurrently
+    // task dispatcher: up to 2 connector tasks run concurrently; a long
+    // task (an LLM-led investigation) runs one at a time on its own lane
     let sem = Arc::new(tokio::sync::Semaphore::new(2));
+    let long_sem = Arc::new(tokio::sync::Semaphore::new(1));
     let st = state.clone();
     tokio::spawn(async move {
         let mut rx = rx;
         while let Some(rec) = rx.recv().await {
+            if crate::tasks::is_long(&rec.kind) {
+                let st2 = st.clone();
+                let sem = long_sem.clone();
+                tokio::spawn(async move {
+                    let permit = sem.acquire_owned().await.expect("semaphore closed");
+                    crate::tasks::run_task_public(st2, rec).await;
+                    drop(permit);
+                });
+                continue;
+            }
             let permit = sem.clone().acquire_owned().await.expect("semaphore closed");
             let st2 = st.clone();
             tokio::spawn(async move {

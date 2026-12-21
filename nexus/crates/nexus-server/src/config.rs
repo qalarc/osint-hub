@@ -33,6 +33,22 @@ pub struct ConnectorCfg {
     pub glm_reasoning_effort: String,
     #[serde(default)]
     pub hibp_api_key: Option<String>,
+    /// May a failed remote call fall back to the local ollama model? Tests say no.
+    #[serde(default = "default_true")]
+    pub glm_allow_local: bool,
+    /// Model that drives an LLM-led investigation ("" = `glm_model`).
+    #[serde(default)]
+    pub agent_model: String,
+    /// Reasoning effort of that model — driving needs less than writing does.
+    #[serde(default)]
+    pub agent_effort: String,
+    /// Web search — Z.AI's search MCP, on the same key as the model.
+    #[serde(default)]
+    pub websearch_url: String,
+}
+
+fn default_true() -> bool {
+    true
 }
 
 impl ConnectorCfg {
@@ -67,6 +83,10 @@ impl ConnectorCfg {
             glm_local_model: env_or("GLM_LOCAL_MODEL", "qwen2.5-coder:32b"),
             glm_reasoning_effort: env_or("GLM_REASONING_EFFORT", "high"),
             hibp_api_key: env_opt("HIBP_API_KEY"),
+            glm_allow_local: env_opt("GLM_ALLOW_LOCAL").map(|v| v != "0").unwrap_or(true),
+            agent_model: env_opt("NEXUS_AGENT_MODEL").unwrap_or_default(),
+            agent_effort: env_or("NEXUS_AGENT_EFFORT", "medium"),
+            websearch_url: env_or("ZAI_WEBSEARCH_URL", "https://api.z.ai/api/mcp/web_search_prime/mcp"),
         }
     }
 
@@ -87,6 +107,10 @@ impl ConnectorCfg {
             "glm_api_base": self.glm_api_base,
             "glm_model": self.glm_model,
             "glm_reasoning_effort": self.glm_reasoning_effort,
+            "agent_model": self.agent_model,
+            "agent_effort": self.agent_effort,
+            "glm_allow_local": self.glm_allow_local,
+            "websearch_url": self.websearch_url,
             "hibp_api_key": self.hibp_api_key.is_some(),
         })
     }

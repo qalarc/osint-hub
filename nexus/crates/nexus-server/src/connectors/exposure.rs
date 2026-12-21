@@ -804,6 +804,104 @@ impl Assessor<'_> {
         (row(outcome, Some(score), summary), findings, best.map(|(_, c)| c).unwrap_or_default())
     }
 
+    /// Web mentions — what the searches of an LLM-led investigation turned
+    /// up. Examined once a search has run. A result counts against the subject
+    /// only where Jev graded it about them; an ungraded result that carries the
+    /// name is a mention, and is reported as one.
+    fn web(&self, c: &Class) -> (ClassRow, Vec<Finding>) {
+        let results: Vec<Evidence> = evidence(self.store, &self.person.id)
+            .into_iter()
+            .filter(|e| e.raw.get("source").and_then(Value::as_str) == Some("web_search"))
+            .collect();
+        if results.is_empty() {
+            return (
+                unchecked("no web search has run — an LLM-led investigation (agent_investigate) searches the web; it needs a model key on this instance"),
+                Vec::new(),
+            );
+        }
+        let queries = unique(results.iter().filter_map(|e| e.raw.get("query").and_then(Value::as_str).map(String::from)));
+        let unit = |n: usize| if n == 1 { "query" } else { "queries" };
+        let about: Vec<&Evidence> = results
+            .iter()
+            .filter(|e| e.raw.pointer("/jev/about_subject").and_then(Value::as_bool) == Some(true) && e.confidence >= 0.8)
+            .collect();
+        // an ungraded result carries `"jev": null` — no key for it on the instance
+        let ungraded: Vec<&Evidence> =
+            results.iter().filter(|e| e.raw.get("jev").is_none_or(Value::is_null)).collect();
+        if !about.is_empty() {
+            let titles: Vec<String> = about.iter().filter_map(|e| e.title.clone()).collect();
+            let score = if about.len() >= 3 { 50 } else { 30 };
+            let findings = vec![finding(
+                c,
+                Severity::Low,
+                format!("{} web page(s) about the subject, found by searching the name", about.len()),
+                format!("Searches run: {}. Pages: {}.", list(&queries, 5), list(&titles, 5)),
+                "What is public is public: a removal request belongs with each site. Read each page for details you would rather not have joined to your name.",
+                about.iter().filter_map(|e| e.url.clone().map(|u| json!({"title": e.title, "url": u}))).take(6).collect(),
+                0.75,
+            )];
+            return (
+                row(
+                    Outcome::Exposed,
+                    Some(score),
+                    format!("{} page(s) about the subject, from {} search result(s) across {} {}", about.len(), results.len(), queries.len(), unit(queries.len())),
+                ),
+                findings,
+            );
+        }
+        // nothing graded about the subject: the name in a result is a mention, not a match
+        let name = self.person.label.to_lowercase();
+        let mentions: Vec<&Evidence> = ungraded
+            .iter()
+            .copied()
+            .filter(|e| {
+                let text = format!("{} {}", e.title.as_deref().unwrap_or(""), e.snippet.as_deref().unwrap_or("")).to_lowercase();
+                !name.is_empty() && text.contains(&name)
+            })
+            .collect();
+        if !mentions.is_empty() {
+            let titles: Vec<String> = mentions.iter().filter_map(|e| e.title.clone()).collect();
+            let findings = vec![finding(
+                c,
+                Severity::Low,
+                format!("{} search result(s) mention the name — none confirmed to be the subject", mentions.len()),
+                format!("Searches run: {}. Pages: {}.", list(&queries, 5), list(&titles, 5)),
+                "A mention of a name is not the person: read each before relying on it.",
+                mentions.iter().filter_map(|e| e.url.clone().map(|u| json!({"title": e.title, "url": u}))).take(6).collect(),
+                0.4,
+            )];
+            return (
+                row(
+                    Outcome::Exposed,
+                    Some(15),
+                    format!("{} result(s) mention the name, unconfirmed; {} {}", mentions.len(), queries.len(), unit(queries.len())),
+                ),
+                findings,
+            );
+        }
+        if ungraded.is_empty() {
+            return (
+                row(
+                    Outcome::Clear,
+                    Some(0),
+                    format!("{} search result(s) across {} {} — none about the subject", results.len(), queries.len(), unit(queries.len())),
+                ),
+                Vec::new(),
+            );
+        }
+        (
+            ClassRow {
+                outcome: Outcome::NotChecked,
+                score: None,
+                summary: format!("{} search result(s) on file, none graded", results.len()),
+                needs: Some(
+                    "a Jev key (JEV_API_KEY) grades each result as about the subject or not; without one, read them in the case".to_string(),
+                ),
+            },
+            Vec::new(),
+        )
+    }
+
     fn run(&self) -> Value {
         let own_mail = self.personal_emails();
         let swept = self.handles().iter().any(|h| h.data.get("swept_at").is_some() || h.data.get("no_sweep").is_some());
@@ -826,10 +924,8 @@ impl Assessor<'_> {
                 "disclosure" => self.disclosure(c, &v),
                 "website" => self.website(c, &v),
                 "image" => self.image(c),
-                _ => (
-                    unchecked("needs a web-search key — data-broker listings, mentions and where the phone number appears are not looked up on this instance"),
-                    Vec::new(),
-                ),
+                "web" => self.web(c),
+                _ => (unchecked("not assessed on this instance"), Vec::new()),
             };
             rows.push((c, r));
             findings.extend(f);
@@ -995,6 +1091,62 @@ mod tests {
         r["classes"].as_array().unwrap().iter().find(|c| c["id"] == id).unwrap()
     }
 
+    /// A search result on file for the person, its confidence following the
+    /// grading the way it does when an investigation files one.
+    fn web_ev(store: &Store, case: &str, p: &Entity, title: &str, url: &str, snippet: &str, jev: Option<Value>) {
+        let conf = match jev.as_ref().and_then(|j| j["about_subject"].as_bool()) {
+            Some(true) => 0.9,
+            Some(false) => 0.1,
+            None => 0.5,
+        };
+        store
+            .add_evidence(
+                NewEvidence::new(case, &p.id, "web_result")
+                    .with_title(title)
+                    .with_url(url)
+                    .with_snippet(snippet)
+                    .with_raw(json!({"source": "web_search", "query": "\"Alexei Brown\"", "jev": jev}))
+                    .with_confidence(conf),
+            )
+            .unwrap();
+    }
+
+    #[test]
+    fn web_mentions_come_from_search_evidence_and_say_how_sure_they_are() {
+        // graded about the subject by Jev
+        let (store, case) = setup();
+        let p = ent(&store, &case, EType::Person, "Alexei Brown", json!({}));
+        web_ev(&store, &case, &p, "A founder's story", "https://news.example.com/a", "Alexei Brown on building a company", Some(json!({"about_subject": true, "confidence": 0.93})));
+        web_ev(&store, &case, &p, "A namesake's blog", "https://blog.example.com/b", "Alexei Brown writes about cooking", Some(json!({"about_subject": false, "confidence": 0.88})));
+        let r = assess(&store, &case, &p.id).unwrap();
+        assert_eq!((class(&r, "web")["outcome"].as_str(), class(&r, "web")["score"].as_u64()), (Some("exposed"), Some(30)));
+        assert!(r["findings"].as_array().unwrap().iter().any(|f| f["title"].as_str().unwrap().starts_with("1 web page(s) about the subject")));
+        assert_eq!(r["examined"], 1, "web is examined, though it carries no weight");
+
+        // every result graded, none about the subject
+        let (store, case) = setup();
+        let p = ent(&store, &case, EType::Person, "Alexei Brown", json!({}));
+        web_ev(&store, &case, &p, "Someone else", "https://x.example/c", "Alexei Brown is a common name", Some(json!({"about_subject": false, "confidence": 0.9})));
+        let r = assess(&store, &case, &p.id).unwrap();
+        assert_eq!((class(&r, "web")["outcome"].as_str(), class(&r, "web")["score"].as_u64()), (Some("clear"), Some(0)));
+
+        // no Jev on the instance: the name in a result is a mention, not a match
+        let (store, case) = setup();
+        let p = ent(&store, &case, EType::Person, "Alexei Brown", json!({}));
+        web_ev(&store, &case, &p, "Alexei Brown — profile", "https://dir.example.com/d", "Contact details for Alexei Brown", None);
+        let r = assess(&store, &case, &p.id).unwrap();
+        assert_eq!((class(&r, "web")["outcome"].as_str(), class(&r, "web")["score"].as_u64()), (Some("exposed"), Some(15)), "unconfirmed, and said to be");
+        assert!(r["findings"].as_array().unwrap().iter().any(|f| f["title"].as_str().unwrap().contains("mention the name")));
+
+        // ungraded and not even the name: unexamined, with what would examine it
+        let (store, case) = setup();
+        let p = ent(&store, &case, EType::Person, "Alexei Brown", json!({}));
+        web_ev(&store, &case, &p, "Unrelated", "https://u.example.com/e", "Nothing to do with anyone", None);
+        let r = assess(&store, &case, &p.id).unwrap();
+        assert_eq!(class(&r, "web")["outcome"], "not_checked");
+        assert!(class(&r, "web")["needs"].as_str().unwrap().contains("JEV_API_KEY"));
+    }
+
     #[test]
     fn a_subject_with_everything_on_file() {
         let (store, case) = setup();
@@ -1042,7 +1194,7 @@ mod tests {
         ] {
             assert_eq!((class(&r, id)["outcome"].as_str(), class(&r, id)["score"].as_u64()), (Some(outcome), Some(score)), "{id}");
         }
-        assert_eq!(class(&r, "web")["outcome"], "not_checked", "no web-search key: listed, never counted");
+        assert_eq!(class(&r, "web")["outcome"], "not_checked", "no web search has run");
         let chain: Vec<&str> = r["chain"].as_array().unwrap().iter().map(|s| s["kind"].as_str().unwrap()).collect();
         assert_eq!(chain, ["name", "account", "website", "email", "phone"]);
         let sev: Vec<&str> = r["findings"].as_array().unwrap().iter().map(|f| f["severity"].as_str().unwrap()).collect();

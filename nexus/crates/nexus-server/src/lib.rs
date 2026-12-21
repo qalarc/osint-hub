@@ -4,6 +4,7 @@
 //! - [`Config`] / [`ConnectorCfg`] (config.rs)
 //! - [`AppState`] + [`init_state`] + [`build_router`] + [`serve`] (state.rs)
 
+pub mod agent;
 pub mod bus;
 pub mod config;
 pub mod connectors;
