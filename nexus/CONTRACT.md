@@ -39,8 +39,19 @@ Authorized-use OSINT only. Ethics framing mirrors flowsint ETHICS.md.
 | `NEXUS_TOKEN` | (none) | when set, every `/api` route but `/api/health` needs `Authorization: Bearer` |
 | `NEXUS_PUBLIC_SEARCH` | (unset) | `1` opts an instance out of the search privacy gate (§4) |
 | `GITHUB_TOKEN` | (none; `GH_TOKEN` as fallback) | optional bearer, sent to `api.github.com` only (name search + profile reads). Key-less GitHub allows 60 core + 10 search requests/hour per IP — one deep investigation outspends it and profile reads then 403 until the hour turns |
+| `GLM_API_KEY` | (none) | model key (Z.AI GLM). Brings the story writer, LLM-led investigations (`agent_investigate`) and a real web search. Health `llm`. NEVER log; environment only — the runtime overlay does not accept it |
+| `GLM_API_BASE` | `https://api.z.ai/api/coding/paas/v4` | chat-completions base of the model |
+| `GLM_MODEL` | `glm-5.3-flash` | model that writes the story |
+| `GLM_REASONING_EFFORT` | `high` | reasoning effort of the story |
+| `GLM_LOCAL_MODEL` | `qwen2.5-coder:32b` | local Ollama fallback when the remote model fails |
+| `GLM_ALLOW_LOCAL` | `1` | `0` disables the local fallback (tests; instances that must never load a local model) |
+| `NEXUS_AGENT_MODEL` | (none → `GLM_MODEL`) | model that drives an LLM-led investigation |
+| `NEXUS_AGENT_EFFORT` | `medium` | its reasoning effort — driving needs less than writing |
+| `ZAI_WEBSEARCH_URL` | `https://api.z.ai/api/mcp/web_search_prime/mcp` | web search — Z.AI's search MCP, on the same key as the model |
+| `HIBP_API_KEY` | (none) | Have I Been Pwned; without it breach exposure is "not examined", never "clear" |
 
-Health `{connector: up|down|unset}` for hub, flowsint, openplanter, archon, laya, jev.
+Health `{connector: up|down|unset}` for hub, flowsint, openplanter, archon, laya, jev, llm
+(`llm` is `up` when a model key is present, `unset` otherwise).
 Triage engine chain (configurable order): `jev` (remote calibrated) → `laya`
 (local fine-tuned) → `heuristic` (always available). First *configured and
 healthy* engine wins; response reports which engine ran.
@@ -187,17 +198,26 @@ lines: `{"type":"case_updated|task_update|entity_added","case_id":...,...}`.
 - `GET  /api/cases/{id}/path?a=e_1&b=e_2` → `{"path":[ids] | null}`
 - `GET  /api/cases/{id}/pivots?entity=e_1` → `{"pivots":[PivotSuggestion...]}`
 
-### Subject intake — the ordered front door
+### Subject intake — the front door
 - `POST /api/cases/{id}/intake` `{name?, aliases?, usernames?, emails?,
-  phones?, domains?, images?, location?, notes?, hub_job? | hub_snapshot?, run?}`
-  → 201 `{person:{id,label}|null, entities:[{id,etype,label,created}],
+  phones?, domains?, images?, location?, notes?, hub_job? | hub_snapshot?, run?,
+  driver?, agent?}` → 201 `{person:{id,label}|null, entities:[{id,etype,label,created}],
   task_id|null, note}`. Every identifier is recorded and linked to the person
   (`uses`, 0.9 — the analyst vouched for it); `hub_job` pulls a finished hub
   scan by id, `hub_snapshot` ingests one in hand (the hub UI, the lite engine).
-  `run:true` queues `investigate` on the person, or `link_names` on the first
-  handle when no name was given. Idempotent: re-submitting adds what is new.
-- `POST /api/intake` `{case_name?, subject:{…intake fields…}, run?}` → 201 as
-  above plus `case`. Case name defaults to the name, else the first handle.
+  `run:true` queues an investigation on the person, or `link_names` on the
+  first handle when no name was given. `driver` picks the investigation:
+  `"agent"` → `agent_investigate`; `"pipeline"` → `investigate`; `"auto"`, the
+  default → agent where a model key is present, pipeline where none is.
+  `agent: {max_turns?, max_actions?, max_searches?, max_minutes?, tools?,
+  seed_names?}` is passed to `agent_investigate` as its params (only these
+  keys; ignored for the ordered one). Idempotent: re-submitting adds what is
+  new. Monitors are unaffected: they schedule `person_sweep` / `hub_scan`
+  only, so nothing spends model tokens on a timer.
+- `POST /api/intake` `{case_name?, subject:{…intake fields…}, run?, driver?,
+  agent?}` → 201 as above plus `case`. Case name defaults to the name, else
+  the first handle. `run`, `driver` and `agent` are accepted at the top level
+  too — that is where the osint hub sends `run`.
 - `POST /api/cases/{id}/hub_import` `{job_id}` | `{snapshot}` →
   `{"ok":true,"summary":"..."}`. A job carrying `value.name` also gets its
   person: the handles it swept link to a person of that name as `provided`.
@@ -241,9 +261,24 @@ for everything but health instead.
     becomes a `social_profile` (`has_profile` from the handle) + evidence +
     timeline. Soft-404 and page-gone hits stay as evidence on the handle only.
   - `investigate` — on a `person`, params `{rescan?, skip_names?}`. The
-    ordered pathway: ① anchors (emails → registrations, gravatar, HIBP)
-    ② name search (GitHub users, Brave → profile URLs) ③ derived handle
-    candidates swept ④ profile enrichment ⑤ identity scoring ⑥ pivots.
+    ordered pathway: ① anchors (each e-mail → registrations, gravatar, HIBP
+    with a key, the GitHub account whose commits carry it, stealer logs; each
+    phone → the hub) ② name search (GitHub users, Bluesky, Mastodon, Stack
+    Overflow, Codeberg, web results) ③ handle candidates derived from the
+    name ④ sweep of every handle through the hub ⑤ profile enrichment
+    ⑥ pivots from the websites the subject's profiles list ⑦ identity scoring
+    and pivots.
+  - `agent_investigate` — on a `person`, the LLM-led investigation (§5,
+    agent.rs). Needs a model key (`GLM_API_KEY`); without one the task errors
+    at once, saying the ordered one runs without it. Params
+    `{max_turns?, max_actions?, max_searches?, max_minutes?, tools?, seed_names?}`
+    — a budget may only lower the default (14 turns, 30 actions, 10 searches,
+    12 minutes); `tools` narrows the toolset; `seed_names:false` skips the
+    seed's name search; `seed_sweep:false` leaves what it found unswept. Every turn is a timeline event `agent_step` (reason,
+    actions) and a task-log line; the run ends with an `agent` event on the
+    timeline and the model's summary as the person's narrative (blurb + article
+    "Investigation notes — {name}"). The `agent` event carries `summary_by`:
+  `model`, or `nexus` when the record wrote its own account.
   - `link_names` — on a `username`: sweep the handle, read its profiles,
     confirm the name behind them (link to a known person or pull a new one
     in), then `investigate` that person.
@@ -311,13 +346,18 @@ pub async fn serve(cfg: Config) -> anyhow::Result<()>; // bind 127.0.0.1:NEXUS_P
   hub's own fetch. Ingest per (qtype,qvalue) subject: username → profile
   nodes + `has_profile` + evidence; `filtered` and `gone` → evidence on the
   handle only (0.1); email → `data.registrations` + profiles; phone →
-  facts in `data` + search pivots as evidence. A hub without `hits` is
+  facts in `data` + search pivots as evidence. Every e-mail, phone and
+  image scan stamps its subject `scanned_at` (+ `scan_job`); a username sweep
+  stamps `swept_fast: true` after a light pass (a full one clears it). A hub
+  without `hits` is
   merged here from `results` with a static soft-404 seed.
 - **enrich.rs** — reads a profile page through the platform's own API
   (GitHub, GitLab, Keybase, Hugging Face, Docker Hub, Telegram, Mastodon,
   Bluesky) → `display_name avatar bio location linked[]` onto the profile.
 - **namesearch.rs** — name → handles: GitHub user search (`"<name>"
-  in:fullname`) + Brave results narrowed to profile URLs; each hit is a
+  in:fullname`), the Bluesky / Mastodon APIs, then web results narrowed to
+  profile URLs — the real search (`websearch.rs`) where a model key is
+  configured, else the key-less scrapes (Brave → DuckDuckGo); each hit is a
   `name_search` handle at 0.45 until a profile shows the name.
 - **identity.rs** — scores every handle of a person (origin, profile display
   names, email local-part, gravatar / registration overlap, name-in-handle,
@@ -367,11 +407,73 @@ pub async fn serve(cfg: Config) -> anyhow::Result<()>; // bind 127.0.0.1:NEXUS_P
   (c) hub-hit noise gate — optional `noul` "is this a genuine profile
   match?" when a sherlock hit is low-confidence; FLAG (evidence
   confidence 0.5, note in snippet) never DROP; (d) claim gate for brief
-  gray-band claims. Unset key / any error → fall through the engine chain
+  gray-band claims; (e) search-result grading in the LLM-led investigation —
+  per result one `noul` "is this about the person named …?", state = the
+  result's title and summary plus a line of context about the subject
+  (location, sites, vouched accounts). Unset key / any error → fall through the engine chain
   silently (log at debug). Batch multiple questions against one state in a
   single call when possible.
 - **websearch.rs** — pure URL builders (no scraping): google/ddg/bing/news/
-  wikipedia/reddit/youtube + site: dorks per etype + username guesses.
+  wikipedia/reddit/youtube + site: dorks per etype + username guesses. And
+  the real search when `glm_api_key` is set: `POST {ZAI_WEBSEARCH_URL}` (Z.AI's
+  search MCP over JSON-RPC: `initialize` → `notifications/initialized` →
+  `tools/call web_search_prime {search_query, …}`, Bearer = the model key) →
+  up to 10 `{title, link, content, refer}`. The engine does not enforce a
+  domain filter, so `search(http, query, domain)` adds `site:<domain>` to the
+  query itself.
+- **glm.rs** — the model client. `chat(http, cfg, Chat{system, user,
+  max_tokens, temperature, effort, model, json_schema})` → `Reply{content,
+  usage, remote}`: remote chat-completions first (strict JSON via
+  `response_format: json_object`; thinking + `reasoning_effort` only for
+  `glm-5.3*` model names), then a local Ollama fallback
+  (`http://127.0.0.1:11434/api/chat`, its `format` = the schema) unless
+  `GLM_ALLOW_LOCAL=0`. `story()` is built on it.
+- **agent.rs** — the LLM-led investigation (§4 `agent_investigate`). The
+  model drives, the code verifies. Seed, no model: the subject's own
+  addresses and numbers, one name search, then the light pass over the handles
+  it found (nobody has vouched for them yet), then identity scoring — so the
+  first turn sees profiles, not bare labels. Per turn: a compact state view (subject,
+  handles with their identity verdicts, e-mails, phones, sites, results about
+  the subject, the ledger of what was done, the budget left) → one strict-JSON
+  call → `{reason, actions:[{tool,args}]}` (≤3) or `{reason, done, summary}`.
+  Every action is checked against the registry and the policy before it runs;
+  a refused one goes back to the model as `ok:false` and is logged. Tools:
+  `web_search {query, domain?}` (results → evidence `web_result` on the person,
+  `raw.source:"web_search"`, `raw.jev:{about_subject, confidence}|null` —
+  Jev's `noul` grades each when a Jev key is set, ≥0.8 counts as about the
+  subject), `read_page {url}` (evidence `page`; ≤6000 chars returned;
+  e-mails, phones and accounts the page publishes are reported, not filed),
+  `search_name {name}`, `sweep_handle {handle}`, `enrich_profile {handle}`,
+  `pivot_sites {}`, `check_email {email}`, `phone_facts {phone}`,
+  `reverse_image {url}`. Each result's grading (when a Jev key is set) is
+  told what the case knows that tells the subject from a namesake — a
+  location, the sites of theirs on file, the accounts identity has vouched
+  for — beside the result's title and summary.
+  Policy — the subject only. The e-mail, phone and image tools take the
+  subject's *own* identifiers: given for them, or published by a profile or
+  site of theirs. One with `origin: "derived"` — merely listed on a website,
+  vouched for by nobody — is refused, in the seed as in the tools (the
+  exposure read already discounted such addresses; the ordered `investigate`
+  still checks every address on file at its step ①). A swept or enriched
+  handle is one the case shows or a plain guess (≤6 guessed per run), never
+  one shown to be someone else's; a repeated query is refused; a search past
+  the search budget is refused; an address or number already checked is
+  answered from the file; a page that would not read is remembered for the
+  run and not fetched again.
+  Sweeps: a handle nobody had vouched for gets the light pass (one tool), and
+  the handle is stamped `swept_fast: true`; a full sweep clears the stamp.
+  `sweep_handle` on a handle that got the light pass and has since been
+  vouched for runs the full site list — once.
+  A phone scan stamps the number `scanned_at` / `scan_job`, as e-mail and
+  image scans do.
+  Stops: the model says done · turn, time or action budget · two turns in a
+  row that did nothing new (every action refused or already done — a real
+  answer that came back empty is a finding) · three model failures in a row.
+  A run that stopped
+  short of the model's `done` is asked once for its summary; nothing usable
+  comes back, and NEXUS files the record's own account, labelled as such
+  (`summary_by`: `model` | `nexus` on the `agent` event). Runs one at a time
+  on its own lane, so it never holds a scan slot.
 
 ## 6. Web UI (webui/ — Vite + TypeScript + Cytoscape.js)
 

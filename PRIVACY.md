@@ -1,6 +1,6 @@
 # Privacy & Use Notice — OSINT Hub (osint.qalarc.com)
 
-_Owner: qalarc · Contact: team@qalarc.com · Last updated: 2026-12-20_
+_Owner: qalarc · Contact: team@qalarc.com · Last updated: 2026-12-21_
 
 ## What this service does
 
@@ -22,6 +22,26 @@ Cloudflare-native "lite" checker.
 - Checks are performed **from server IPs** (Cloudflare edge or the operator's backend); the
   platforms being checked may log those requests.
 - We do **not** compile dossiers, sell data, or build a face/image index.
+
+## NEXUS workbench and the model
+
+NEXUS (the case workbench behind "Open in NEXUS") keeps its cases in a
+database on the operator's own server. The public sandbox has **no model key**:
+it runs the fixed, ordered investigation and never calls a language model.
+
+On an instance where the operator has configured a model key, an **LLM-led
+investigation** sends to the model provider (Z.AI by default) the subject's
+name and identifiers, a digest of what has been found, the model's own search
+queries, and excerpts of the pages it chooses to read; web searches go through
+the same provider. Where a calibrated-decision key (Jev, TypeSafe AI) is
+configured, each search result's title and summary are sent to it for one
+yes/no — is this about the subject? — with a line of context already on file
+(a location, sites, confirmed accounts). What the model may do is bounded in
+code (turn, action,
+search and time budgets; e-mail, phone and image lookups only for identifiers
+already on file for the subject), and text fetched from the web is treated as
+data, never as instructions. Nothing the model writes becomes a fact in a case
+unless a tool put it there.
 
 ## Accuracy
 

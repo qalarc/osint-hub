@@ -5,6 +5,7 @@
  */
 import { api, type BatchResult } from './api';
 import { clear, emptyState, h, guarded, openModal, timeAgo, toast, truncate } from './dom';
+import { setHealth } from './caps';
 import { etypeColor } from './graph';
 import { ETYPES, type Case, type CaseGraph, type Entity, type Health, type Task } from './types';
 
@@ -459,6 +460,7 @@ export class Rail {
   }
 
   private renderHealth(health: Health | null): void {
+    setHealth(health); // what the rest of the workbench may offer
     clear(this.healthList);
     const connectors: Array<[string, string]> = health
       ? Object.entries(health.connectors)

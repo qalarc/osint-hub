@@ -84,10 +84,55 @@ offered. Degradation is graceful by design.
 | archon | canon / RAG grounding — evidence push, cited answers | archon_url |
 | laya | local fine-tuned decision model for lead triage | laya_url (empty = heuristic) |
 | jev | TypeSafe calibrated decision engine (remote) | jev_url + jev_api_key |
+| llm | the model key: enables LLM-led investigations and a real web search (stories also run on a local model) | glm_api_key on the server (GLM_API_KEY) |
 
 Set FLOWSINT_URL (or the matching Settings field) to a running flowsint
 instance to enable its enrichers; openplanter needs the agent binary
 discoverable on PATH unless you set the path explicitly in Settings.
+
+## Two ways to investigate
+
+Subject intake ("＋ subject intake") records everything known about a person
+and, with "run the investigation now" ticked, queues an investigation. The
+\`driven by\` choice picks which kind:
+
+- **Ordered steps** (always available) — a fixed pathway that does the same
+  thing every time: e-mail and phone anchors → name search → handle sweep →
+  profile enrichment → identity scoring → pivots. On a person's inspector
+  this is "◆ investigate".
+- **LLM-led** (needs a model key — the \`llm\` connector in the left rail) — a
+  model reads what the case knows and chooses each next lookup: a web search,
+  a page to read, a handle to sweep or enrich, a check on the subject's own
+  e-mail or phone. It stops when it says it is done, when its budget runs out
+  (14 turns, 30 actions, 10 searches, 12 minutes — each can be lowered per
+  intake with \`agent: {max_turns, …}\`), or after two turns that did
+  nothing new. Its summary becomes the person's narrative and an "Investigation
+  notes" article — asked for once more when a run stops short, else written
+  by NEXUS from the record and labelled so; every turn's reason is on the
+  timeline (\`agent_step\`) and in the console. Only the subject's own
+  addresses and numbers are checked: one merely listed on a website is left
+  alone until an analyst confirms it. On a person's inspector this is
+  "✦ investigate (LLM)".
+
+**Automatic**, the default, is LLM-led where a model key is configured and
+ordered steps where none is. The public sandbox has none, so it always runs
+the ordered steps.
+
+What the model may do is bounded in code, not in the prompt: it picks from
+nine tools with checked arguments; the e-mail, phone and image tools accept
+only identifiers already on file for the subject; text fetched from the web
+is shown to it as data, never followed as instructions; and identity scoring —
+which account is really the subject's — stays with the deterministic scorer.
+Nothing the model writes becomes a fact unless a tool put it there.
+
+**What leaves the machine.** An LLM-led investigation sends to the model
+provider (Z.AI by default): the subject's name and identifiers, a digest of
+what has been found, the model's own search queries, and excerpts of the
+pages it chooses to read. Web searches go through the same provider; with a
+model key the ordered steps' name search does too. Where a Jev key is set,
+each search result's title and summary are sent to it for one yes/no — is
+this about the subject? — with a line of context already on file (a location,
+sites, confirmed accounts).
 
 ## Calibrated decisions (jev → laya → heuristic)
 
@@ -175,12 +220,11 @@ research, or engagements with a written scope. Results are investigative
 leads with provenance, not proof; that is exactly why the claim ledger exists
 with Supported / Single-source / Unverified statuses, so journalism stays
 honest about what any one source supports. Only public footprint is
-collected, and only on request. Respect platform terms and local law. The
-full data-handling statement lives in PRIVACY.md at the repository root.
-
-[Read the full privacy notice →](/api/privacy.md)
-
----
+collected, and only on request. An LLM-led investigation also sends the
+subject's name and identifiers, a digest of what was found and excerpts of
+pages it reads to the model provider — see "Two ways to investigate" above.
+Respect platform terms and local law. The full data-handling statement lives
+in PRIVACY.md at the repository root.
 
 [Read the full privacy notice →](/api/privacy.md)
 `;

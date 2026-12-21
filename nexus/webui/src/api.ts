@@ -363,6 +363,26 @@ export interface IntakeBody {
   hub_job?: string;
   hub_snapshot?: unknown;
   run?: boolean;
+  /** Who drives `run`. "agent": a model chooses each next lookup (needs a model
+   *  key on the instance). "pipeline": the ordered steps. "auto", the default:
+   *  the model where there is a key, the ordered steps where there is not. */
+  driver?: IntakeDriver;
+  /** For an LLM-led run: budgets and the tool list. A budget can only lower the
+   *  server's default (14 turns, 30 actions, 10 searches, 12 minutes). */
+  agent?: IntakeAgent;
+}
+export type IntakeDriver = 'agent' | 'pipeline' | 'auto';
+export interface IntakeAgent {
+  max_turns?: number;
+  max_actions?: number;
+  max_searches?: number;
+  max_minutes?: number;
+  /** Narrow the toolset, e.g. ['web_search', 'read_page']. */
+  tools?: string[];
+  /** False → the seed skips its name search (default true). */
+  seed_names?: boolean;
+  /** False → the seed does not sweep what the name search found (default true). */
+  seed_sweep?: boolean;
 }
 export interface IntakeEntity { id: string; etype?: string; label: string; created?: boolean }
 export interface IntakeResult {

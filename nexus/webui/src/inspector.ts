@@ -6,6 +6,7 @@ import { api, type MergePreview } from './api';
 import {
   clear, emptyState, fmtTs, guarded, h, inputModal, openModal, toast, truncate,
 } from './dom';
+import { caps, onCapsChange } from './caps';
 import { etypeColor } from './graph';
 import {
   type Entity, type EntityDetail, type PivotSuggestion, type Relation, type Task,
@@ -71,9 +72,10 @@ export function pivotToTask(
     case 'web_pivots':
       return { kind: 'web_pivots', params: {} };
     case 'investigate':
+    case 'agent_investigate':
     case 'link_names':
     case 'email_waterfall':
-      // the ordered pathways take no parameters — the target says it all
+      // the investigations take no parameters — the target says it all
       return { kind: head, params: {} };
     default:
       return { kind: head, params: rest ? { scan: rest } : {} };
@@ -346,7 +348,7 @@ export class Inspector {
         class: 'btn btn-sm', type: 'button',
         title: 'POST /api/cases/{id}/monitors — re-run every 24h and diff new hits into the timeline',
         onclick: () => {
-          const kind = String(e.etype) === 'person' ? 'investigate' : 'hub_scan';
+          const kind = String(e.etype) === 'person' ? 'person_sweep' : 'hub_scan';
           void guarded(api.createMonitor(caseId, {
             entity_id: e.id, kind, interval_hours: 24,
           }).then((r) => {
@@ -749,6 +751,16 @@ export class Inspector {
         title: 'investigate — the ordered pathway: anchors → name search → handle sweep → profile enrichment → identity scoring → pivots',
         onclick: () => post('investigate', {}, 'investigate queued — anchors → names → handles → sweep → enrich → correlate → pivots'),
       }, '◆ investigate'));
+      // LLM-led: offered only where a model key is configured — the server refuses it elsewhere
+      const llmBtn = h('button', {
+        class: 'btn btn-sm', type: 'button',
+        title: 'LLM-led investigation — a model reads what the case knows and chooses each next lookup (web search, pages, handle sweeps) until it is done or its budget runs out. Takes minutes; the subject\'s name, identifiers and what is found go to the model provider',
+        onclick: () => post('agent_investigate', {}, 'LLM-led investigation queued — the model chooses each step; follow it in the console'),
+      }, '✦ investigate (LLM)') as HTMLButtonElement;
+      const offerLlm = (): void => { llmBtn.style.display = caps.llm ? '' : 'none'; };
+      offerLlm();
+      const stopCaps = onCapsChange(() => { if (!llmBtn.isConnected) stopCaps(); else offerLlm(); });
+      actionButtons.push(llmBtn);
       actionButtons.push(h('button', {
         class: 'btn btn-sm', type: 'button',
         title: 'person sweep only — derive handle candidates from the name and sweep each (sherlock+maigret)',
