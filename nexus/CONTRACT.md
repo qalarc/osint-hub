@@ -430,9 +430,11 @@ pub async fn serve(cfg: Config) -> anyhow::Result<()>; // bind 127.0.0.1:NEXUS_P
   `GLM_ALLOW_LOCAL=0`. `story()` is built on it.
 - **agent.rs** — the LLM-led investigation (§4 `agent_investigate`). The
   model drives, the code verifies. Seed, no model: the subject's own
-  addresses and numbers, one name search, then the light pass over the handles
-  it found (nobody has vouched for them yet), then identity scoring — so the
-  first turn sees profiles, not bare labels. Per turn: a compact state view (subject,
+  addresses and numbers, one name search, the light pass over the handles it
+  found (nobody has vouched for them yet), the profiles behind the ones that
+  have some, then identity scoring — so the first turn sees scored handles,
+  not bare labels. Each seed step is on the ledger the model is shown, and
+  the subject's own name counts as searched. Per turn: a compact state view (subject,
   handles with their identity verdicts, e-mails, phones, sites, results about
   the subject, the ledger of what was done, the budget left) → one strict-JSON
   call → `{reason, actions:[{tool,args}]}` (≤3) or `{reason, done, summary}`.

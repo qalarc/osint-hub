@@ -86,7 +86,7 @@ const TOOLS: &[(&str, &str)] = &[
     ("read_page", "{\"url\": string} — read a public page. Returns its text and the e-mails, phone numbers and accounts it publishes (reported, not filed as the subject's)."),
     ("search_name", "{\"name\": string} — search the profile platforms for a name; returns the handles that publish it."),
     ("sweep_handle", "{\"handle\": string} — check a username across platforms. A handle the case already shows, or a plain spelling of the name. One swept with a light pass gets the full site list once identity vouches for it."),
-    ("enrich_profile", "{\"handle\": string} — read the profiles behind a handle on file: name, avatar, website, employer, published e-mail, linked accounts."),
+    ("enrich_profile", "{\"handle\": string} — read the profiles behind a handle on file: name, avatar, website, employer, published e-mail, linked accounts. A handle with no profile has nothing to read."),
     ("pivot_sites", "{} — read the websites the subject's profiles list: contact details, and the accounts the owner claims."),
     ("check_email", "{\"email\": string} — registrations, linked accounts, public commit history and stealer logs, for an address of the subject's own: one given for them or published by their profiles. An address merely found on a website cannot be checked."),
     ("phone_facts", "{\"phone\": string} — what a phone number on file says about itself, and where it is mentioned."),
@@ -457,6 +457,13 @@ pub async fn run(
         total.entities += found.len();
         total.relations += found.len();
         log(rec, "info", &format!("  {} handle(s) discovered by name", found.len()));
+        // the model is told this was done, and does not spend an action on it again
+        ctx.names_searched.insert(person.label.to_lowercase());
+        ctx.ledger.push_front(format!(
+            "search_name name={:?} (before the first turn) → {} handle(s) discovered by name",
+            person.label,
+            found.len()
+        ));
     }
     // … and where those handles exist: the light pass over the ones nobody has
     // vouched for yet, so the first turn sees profiles, not bare labels
@@ -472,6 +479,29 @@ pub async fn run(
             let (c, swept, _skipped) = tasks::sweep_handles(state, cfg, rec, &pending, false).await;
             total.merge(&c);
             log(rec, "info", &format!("  {swept} handle(s) swept, {} profile(s) found", c.entities));
+            ctx.ledger.push_front(format!(
+                "sweep_handle, light pass (before the first turn) → {swept} handle(s) swept, {} profile(s) found",
+                c.entities
+            ));
+        }
+    }
+    // … and what those profiles say. Identity is scored from the name a profile
+    // publishes, so until they are read every handle scores as noise and there
+    // is nothing sound to rank them by.
+    if seed_sweep && ctx.tool_allowed("enrich_profile") {
+        let g = load(state, &rec.case_id)?;
+        let with_profiles: Vec<Entity> = identity::handles_of(&g, &person.id)
+            .into_iter()
+            .filter(|h| identity::profiles_of(&g, &h.id).iter().any(|p| p.data.get("enriched").is_none()))
+            .collect();
+        if !with_profiles.is_empty() {
+            log(rec, "info", &format!("seed — reading the profiles behind the {} handle(s) that have some", with_profiles.len()));
+            let n = tasks::enrich_and_link(state, rec, &with_profiles).await;
+            log(rec, "info", &format!("  {n} profile(s) read"));
+            ctx.ledger.push_front(format!(
+                "enrich_profile (before the first turn) → {n} profile(s) read behind {} handle(s)",
+                with_profiles.len()
+            ));
         }
     }
     tasks::correlate(state, rec, &person);
@@ -1057,8 +1087,20 @@ async fn tool_enrich_profile(ctx: &mut Ctx<'_>, args: &Value) -> ToolOut {
             })
         })
         .collect();
+    // said plainly, so the model does not spend actions asking again
+    let note = if n > 0 {
+        format!("{pre}{n} profile(s) read behind {handle}")
+    } else if profiles.is_empty() {
+        format!("{pre}nothing to read behind {handle}: it has no profile")
+    } else {
+        let read = profiles.iter().filter(|p| p["enriched"].as_bool() == Some(true)).count();
+        format!(
+            "{pre}nothing new to read behind {handle}: {read} of {} profile(s) already read, the rest are on platforms without a profile reader",
+            profiles.len()
+        )
+    };
     let mut out = ToolOut::ok(
-        format!("{pre}{n} profile(s) read behind {handle}"),
+        note,
         counts,
         json!({"handle": h.label, "enriched": n, "profiles": profiles}),
     );
@@ -1223,7 +1265,8 @@ fn state_view(store: &Store, ctx: &Ctx<'_>, g: &Graph) -> String {
     }
 
     let mut handles = identity::handles_of(g, &p.id);
-    handles.sort_by_key(|h| std::cmp::Reverse(score_of(h)));
+    // the strongest identity first; among equals, the one with more profiles
+    handles.sort_by_key(|h| (std::cmp::Reverse(score_of(h)), std::cmp::Reverse(identity::profiles_of(g, &h.id).len())));
     lines.push(String::from("Handles on file (identity score 0-100 and verdict; where it came from; swept?):"));
     if handles.is_empty() {
         lines.push(String::from("  (none)"));

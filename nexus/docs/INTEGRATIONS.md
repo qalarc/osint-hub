@@ -123,7 +123,8 @@ best-effort, and how to configure each.
   runs out (14 turns, 30 actions, 10 searches, 12 minutes; per-intake params
   can lower them, the hard ceilings are double). Seed without the model:
   e-mail and phone anchors, one name search, the light pass over the handles
-  it found, identity scoring. The model
+  it found, the profiles behind the ones that have some, identity scoring. The
+  model is shown what the seed did before its first turn. The model
   drives, the code verifies: actions are checked against the registry before
   they run; the e-mail, phone and image tools take the subject's own
   identifiers only — an address merely listed on a website is refused until
