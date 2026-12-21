@@ -1193,12 +1193,13 @@ async fn t26_an_identifier_the_case_does_not_tie_to_the_subject_is_not_checked()
 }
 
 /// The hub as the server sees it, keeping every scan it is asked for:
-/// (kind, value, tools). A username scan finds one GitHub profile — or, with
+/// (kind, value, tools). A username scan finds one profile — on a host no
+/// profile reader knows, so no test reaches a real platform — or, with
 /// `found` false, nothing at all; a phone scan returns one fact.
 async fn spawn_recording_hub(found: bool) -> (String, Arc<Mutex<Vec<(String, String, Vec<String>)>>>) {
     async fn job(last: Arc<Mutex<(String, String)>>, found: bool) -> Json<Value> {
         let (kind, value) = last.lock().unwrap().clone();
-        let profiles = if found { json!([{"site": "GitHub", "url": "https://github.com/qalarc"}]) } else { json!([]) };
+        let profiles = if found { json!([{"site": "Example", "url": "https://example.test/qalarc"}]) } else { json!([]) };
         let results = if kind == "phone" {
             json!([{"qtype": "phone", "qvalue": value, "tool": "phone", "status": "ok", "info": [{"key": "Carrier", "value": "Vodafone"}]}])
         } else {
@@ -1439,8 +1440,16 @@ async fn t34_the_seed_sweeps_what_the_name_search_founds() {
     let first = user_message(&requests[0]);
     assert!(first.contains("\n  qalarc — ") && first.contains("1 profile(s) from a light pass; 0 profile(s) read"), "the first turn sees profiles: {first}");
     assert!(log_lines(&done).iter().any(|l| l.contains("seed — where those 1 handle(s) exist")), "{:?}", log_lines(&done));
+    // … and the profiles behind it are read before the first turn too, so
+    // identity has a name to score; the model is told both, and does not repeat them
+    let logs = log_lines(&done);
+    assert!(logs.iter().any(|l| l.contains("seed — reading the profiles behind the 1 handle(s) that have some")), "{logs:?}");
+    assert!(
+        first.contains("enrich_profile (before the first turn)") && first.contains("sweep_handle, light pass (before the first turn)"),
+        "the model is told what the seed did: {first}"
+    );
 
-    // seed_sweep false: what is found is left for the model to sweep
+    // seed_sweep false: what is found is left for the model to sweep and read
     name_hit(&base, &id, &pid, "abrown").await;
     let t = api(&base, "POST", &format!("/api/cases/{id}/tasks"), Some(json!({
         "kind": "agent_investigate", "target": pid, "params": {"seed_names": false, "seed_sweep": false}
@@ -1451,6 +1460,7 @@ async fn t34_the_seed_sweeps_what_the_name_search_founds() {
     assert_eq!(scans.lock().unwrap().len(), 1, "nothing more was swept");
     let requests = model.lock().unwrap().requests.clone();
     assert!(user_message(&requests[1]).contains("\n  abrown — ") && user_message(&requests[1]).contains("not swept yet"), "{}", user_message(&requests[1]));
+    assert!(!user_message(&requests[1]).contains("(before the first turn)"), "nothing of the seed's to report: {}", user_message(&requests[1]));
 }
 
 #[tokio::test]
