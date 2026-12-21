@@ -73,12 +73,14 @@ async fn health(State(state): State<Arc<AppState>>) -> Json<Value> {
         crate::connectors::laya::health(&state.http, &cfg),
         crate::connectors::jev::health(&state.http, &cfg),
     );
+    // the model is not probed: a key is what decides whether it can be used
+    let llm = if crate::connectors::glm::key_present(&cfg) { "up" } else { "unset" };
     Json(json!({
         "ok": true,
         "version": env!("CARGO_PKG_VERSION"),
         "connectors": {
             "hub": hub, "flowsint": flowsint, "openplanter": openplanter,
-            "archon": archon, "laya": laya, "jev": jev,
+            "archon": archon, "laya": laya, "jev": jev, "llm": llm,
         }
     }))
 }
@@ -549,6 +551,7 @@ async fn create_task(
     let valid = [
         "hub_scan",
         "investigate",
+        "agent_investigate",
         "link_names",
         "person_sweep",
         "email_waterfall",
@@ -1069,11 +1072,14 @@ async fn apply_intake(state: &Arc<AppState>, case_id: &str, body: &Value) -> Res
         None => String::new(),
     };
 
-    // run — a person gets the full ordered pathway; a lone handle gets the
-    // names behind it pulled first (that task chains into the investigation)
+    // run — a person gets an investigation; a lone handle gets the names
+    // behind it pulled first (that task chains into the investigation)
     let task_id = if body.get("run").and_then(|r| r.as_bool()).unwrap_or(false) {
         match (&person, &first_handle) {
-            (Some(p), _) => Some(state.tasks.spawn_task(case_id, "investigate", Some(p.id.clone()), json!({})).id.clone()),
+            (Some(p), _) => {
+                let kind = investigation_kind(state, body);
+                Some(state.tasks.spawn_task(case_id, kind, Some(p.id.clone()), agent_params(body)).id.clone())
+            }
             (None, Some(h)) => Some(state.tasks.spawn_task(case_id, "link_names", Some(h.id.clone()), json!({})).id.clone()),
             _ => None,
         }
@@ -1117,6 +1123,31 @@ async fn intake_subject(
     Ok((StatusCode::CREATED, Json(out)).into_response())
 }
 
+/// Which investigation `run` starts for a person. The caller's `driver`
+/// decides: "agent" — a model chooses each step; it needs a model key on this
+/// instance. "pipeline" — the ordered steps. "auto", the default — the model
+/// where there is a key, the ordered steps where there is not.
+fn investigation_kind(state: &Arc<AppState>, body: &Value) -> &'static str {
+    match body.get("driver").and_then(|d| d.as_str()) {
+        Some("agent") => crate::agent::KIND,
+        Some("pipeline") => "investigate",
+        _ if crate::connectors::glm::key_present(&state.connectors()) => crate::agent::KIND,
+        _ => "investigate",
+    }
+}
+
+/// `agent: {…}` on an intake — budgets, the tool list, the seed — handed to
+/// the LLM-led investigation as its params. Only what it reads is passed on.
+fn agent_params(body: &Value) -> Value {
+    const KEYS: &[&str] = &["max_turns", "max_actions", "max_searches", "max_minutes", "tools", "seed_names", "seed_sweep"];
+    match body.get("agent").and_then(Value::as_object) {
+        Some(o) => Value::Object(
+            o.iter().filter(|(k, _)| KEYS.contains(&k.as_str())).map(|(k, v)| (k.clone(), v.clone())).collect(),
+        ),
+        None => json!({}),
+    }
+}
+
 /// POST /api/intake — case + subject in one call (the hub's "send to NEXUS").
 /// {case_name?, subject: {…intake fields…}, run?}
 async fn intake_new_case(
@@ -1130,6 +1161,13 @@ async fn intake_new_case(
     // `run` is accepted at the top level too — that is where the osint hub sends it
     if let (Some(run), Some(o)) = (body.get("run"), subject.as_object_mut()) {
         o.entry("run").or_insert_with(|| run.clone());
+    }
+    // `driver` and `agent` are accepted at the top level for the same reason
+    if let (Some(driver), Some(o)) = (body.get("driver"), subject.as_object_mut()) {
+        o.entry("driver").or_insert_with(|| driver.clone());
+    }
+    if let (Some(agent), Some(o)) = (body.get("agent"), subject.as_object_mut()) {
+        o.entry("agent").or_insert_with(|| agent.clone());
     }
     let case_name = jstr(&body, "case_name")
         .or_else(|| jstr(&subject, "name"))

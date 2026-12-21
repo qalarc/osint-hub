@@ -2,8 +2,10 @@
 //!
 //! Key-less sources: GitHub's full-name user search, and the actor-search
 //! APIs of Bluesky and Mastodon (real JSON APIs — no bot check, no rate
-//! wall); then web results (Brave, DuckDuckGo as fallback) parsed down to
-//! profile URLs on known platforms. Each degrades on its own — a blocked
+//! wall); then web results — a real search engine where a model key is
+//! configured, else the key-less scrapes (Brave, DuckDuckGo as fallback),
+//! which most servers cannot use — parsed down to profile URLs on known
+//! platforms. Each degrades on its own — a blocked
 //! source is a note in the task log, never a failed investigation. Every hit
 //! still has to prove it is the subject: the fuzzy sources (search APIs,
 //! web) are filtered here on the display name, and the caller scores the rest.
@@ -53,7 +55,11 @@ fn urlenc(s: &str) -> String {
 }
 
 /// → (hits, notes). Notes are source failures worth a task-log line.
-pub async fn search(http: &reqwest::Client, name: &str) -> (Vec<NameHit>, Vec<String>) {
+pub async fn search(
+    http: &reqwest::Client,
+    cfg: &crate::config::ConnectorCfg,
+    name: &str,
+) -> (Vec<NameHit>, Vec<String>) {
     let mut out: Vec<NameHit> = Vec::new();
     let mut notes = Vec::new();
     github(http, name, &mut out, &mut notes).await;
@@ -61,7 +67,7 @@ pub async fn search(http: &reqwest::Client, name: &str) -> (Vec<NameHit>, Vec<St
     mastodon(http, name, &mut out, &mut notes).await;
     stackexchange(http, name, &mut out, &mut notes).await;
     codeberg(http, name, &mut out, &mut notes).await;
-    web(http, name, &mut out, &mut notes).await;
+    web(http, cfg, name, &mut out, &mut notes).await;
     // strongest first: display name present, then by platform
     out.sort_by(|a, b| b.display_name.is_some().cmp(&a.display_name.is_some()).then_with(|| a.handle.cmp(&b.handle)));
     out.dedup_by(|a, b| a.platform == b.platform && a.handle.eq_ignore_ascii_case(&b.handle));
@@ -144,7 +150,24 @@ async fn codeberg(http: &reqwest::Client, name: &str, out: &mut Vec<NameHit>, no
 
 /// Web results: Brave first; DuckDuckGo's HTML endpoint when Brave refuses
 /// (it rate-limits non-browser clients fast — HTTP 429, or a bot-check page).
-async fn web(http: &reqwest::Client, name: &str, out: &mut Vec<NameHit>, notes: &mut Vec<String>) {
+async fn web(
+    http: &reqwest::Client,
+    cfg: &crate::config::ConnectorCfg,
+    name: &str,
+    out: &mut Vec<NameHit>,
+    notes: &mut Vec<String>,
+) {
+    // a model key brings a real search engine with it; the scrapes below
+    // are the key-less fallback, which most servers cannot use (bot checks)
+    if let Some(search) = super::websearch::WebSearch::new(cfg) {
+        match prime(&search, http, name, out).await {
+            Ok(n) => {
+                notes.push(format!("web search: {n} profile result(s)"));
+                return;
+            }
+            Err(e) => notes.push(format!("web search unavailable: {e} — falling back to brave")),
+        }
+    }
     match brave(http, name, out).await {
         Ok(n) => {
             if n > 0 {
@@ -350,6 +373,36 @@ async fn github(http: &reqwest::Client, name: &str, out: &mut Vec<NameHit>, note
         out.push(hit);
     }
     notes.push(format!("github: {found} user(s) with that display name"));
+}
+
+/// Profile URLs among the results of a real search: the name in quotes,
+/// then on the two sites a person's profile most often turns up. → number
+/// of profile results, or why the search is unusable. The display name is
+/// not known here — the profile read gives it, later.
+async fn prime(
+    search: &super::websearch::WebSearch,
+    http: &reqwest::Client,
+    name: &str,
+    out: &mut Vec<NameHit>,
+) -> Result<usize, String> {
+    let quoted = format!("\"{name}\"");
+    let mut seen = 0usize;
+    for domain in [None, Some("linkedin.com"), Some("reddit.com")] {
+        for r in search.search(http, &quoted, domain).await? {
+            if let Some((platform, handle)) = profile_from_url(&r.link) {
+                seen += 1;
+                out.push(NameHit {
+                    platform,
+                    handle,
+                    display_name: None,
+                    avatar: None,
+                    source: "web_search",
+                    url: None,
+                });
+            }
+        }
+    }
+    Ok(seen)
 }
 
 /// → number of profile results, or why the source is unusable.
