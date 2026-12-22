@@ -31,6 +31,8 @@ pub struct SiteFacts {
     pub phones: Vec<String>,
     /// (platform, handle, the owner's own claim — rel="me", h-card u-url or sameAs)
     pub socials: Vec<(String, String, bool)>,
+    /// Other pages of this site the page links to: (address, the link's own words).
+    pub links: Vec<(String, String)>,
 }
 
 fn rx(slot: &'static OnceLock<regex::Regex>, pat: &str) -> &'static regex::Regex {
@@ -206,7 +208,8 @@ const PLACEHOLDER_LOCALS: &[&str] = &[
 fn valid_email(addr: &str) -> bool {
     let Some((local, domain)) = addr.split_once('@') else { return false };
     let tld_ok = domain.rsplit('.').next().is_some_and(|t| t.len() >= 2 && t.chars().all(char::is_alphabetic));
-    (1..=64).contains(&local.len())
+    // one letter before the @ is a dummy in a code sample, never a contact line
+    (2..=64).contains(&local.len())
         && !ASSET_EXT.iter().any(|x| addr.ends_with(x))
         && !PLACEHOLDER_LOCALS.contains(&local)
         && !PLACEHOLDER_DOMAINS.contains(&domain)
@@ -290,6 +293,34 @@ pub fn parse(url: &str, html: &str) -> SiteFacts {
             _ => {}
         }
     }
+
+    // the site's own pages: listed, so that a reader follows them instead of guessing addresses
+    static INNER: OnceLock<regex::Regex> = OnceLock::new();
+    if let Some(base) = base.as_ref() {
+        for c in rx(&INNER, r"(?is)<a\s+([^>]+)>(.*?)</a>").captures_iter(&text) {
+            let attrs = attrs_of(&c[1]);
+            let Some(href) = attrs.get("href").map(String::as_str).map(str::trim).filter(|h| !h.is_empty()) else { continue };
+            if href.starts_with('#') {
+                continue;
+            }
+            let Ok(mut abs) = base.join(href) else { continue };
+            if !matches!(abs.scheme(), "http" | "https") || abs.host_str().map(bare) != site_host {
+                continue;
+            }
+            let path = abs.path().to_ascii_lowercase();
+            if path == base.path() || ASSET_EXT.iter().any(|x| path.ends_with(x)) || path.starts_with("/cdn-cgi/") {
+                continue;
+            }
+            abs.set_fragment(None);
+            abs.set_query(None);
+            if f.links.iter().any(|(u, _)| u == abs.as_str()) || f.links.len() >= 24 {
+                continue;
+            }
+            let words = clean(&c[2]);
+            let label = if words.is_empty() { attrs.get("title").cloned().unwrap_or_default() } else { words };
+            f.links.push((abs.to_string(), label.chars().take(60).collect()));
+        }
+    }
     f
 }
 
@@ -343,8 +374,29 @@ mod tests {
 
     #[test]
     fn obfuscated_addresses_are_left_alone() {
-        let f = parse("https://x.example", "<p>alex [at] x.example · noreply@x.example · Firstname@example.com · A.Brown+osint@Lastname.example</p>");
-        assert_eq!(f.emails, ["noreply@x.example", "a.brown+osint@lastname.example"], "template names are dropped, real ones kept");
+        let f = parse("https://x.example", "<p>alex [at] x.example · noreply@x.example · Firstname@example.com · A.Brown+osint@Lastname.example · a@b.com</p>");
+        assert_eq!(f.emails, ["noreply@x.example", "a.brown+osint@lastname.example"], "template names and a code sample's dummy are dropped, real ones kept");
+    }
+
+    #[test]
+    fn the_other_pages_of_the_site_are_listed() {
+        let html = r##"<title>Home</title>
+<a href="/about">About us</a> <a href="/about#team">the team</a> <a href="/blog/post?utm=x">A post</a>
+<a href="https://qalarc.ai/contact/">Contact</a> <a href="/">Home</a> <a href="/assets/js/app.js">app</a>
+<a href="https://github.com/qalarc">code</a> <a href="mailto:hi@qalarc.ai">mail</a> <a href="#top">top</a>
+<a href="/legal" title="Legal">&copy; 2026</a>"##;
+        let f = parse("https://qalarc.ai/", html);
+        assert_eq!(
+            f.links,
+            [
+                ("https://qalarc.ai/about".to_string(), "About us".to_string()),
+                ("https://qalarc.ai/blog/post".to_string(), "A post".to_string()),
+                ("https://qalarc.ai/contact/".to_string(), "Contact".to_string()),
+                ("https://qalarc.ai/legal".to_string(), "&copy; 2026".to_string()),
+            ],
+            "the site's own pages once each, without fragments or queries; not the page itself, an asset or another site"
+        );
+        assert_eq!(parse("https://x.example", "<a href='/a'>a</a>").emails, Vec::<String>::new(), "an address-less page reads the same");
     }
 
     #[test]

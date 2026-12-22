@@ -316,6 +316,8 @@ export interface ExposureReport {
   findings: ExposureFinding[];
   chain: ExposureChainStep[];
   gaps: { class: string; name: string; needs: string | null }[];
+  /** Addresses and numbers on file only a website vouched for — confirm one to have it examined. */
+  unconfirmed: { id: string; label: string; etype: string }[];
   note: string;
 }
 
@@ -459,6 +461,10 @@ export const api = {
   /** Same-entity verdict WITHOUT merging — powers the merge modal preview. */
   mergePreview(id: string, other: string): Promise<MergePreview> {
     return request<MergePreview>(`/entities/${enc(id)}/merge/preview`, json('POST', { other }));
+  },
+  /** Say an identifier on file is the subject's own — a website listed it, or a name search guessed it. */
+  confirm(entityId: string, personId?: string): Promise<{ entity: Entity; person: { id: string; label: string }; already: boolean }> {
+    return request(`/entities/${enc(entityId)}/confirm`, json('POST', personId ? { person_id: personId } : {}));
   },
 
   // ---- relations / evidence / timeline / docs ---------------------------

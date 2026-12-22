@@ -373,7 +373,9 @@ function main(): void {
     taskStarted: (t) => consolePane.noteCreated(t),
   });
 
-  const exposure = new ExposurePane({ caseId: () => state.caseId, entities: () => graph.entities() });
+  const exposure = new ExposurePane({
+    caseId: () => state.caseId, entities: () => graph.entities(), taskStarted: (t) => consolePane.noteCreated(t),
+  });
 
   center.append(timeline.el, analysis.el, coverage.el, exposure.el, story.el, guide.el, stats.el);
   frame.append(rail.el, center, inspector.el);

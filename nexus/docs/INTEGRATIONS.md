@@ -120,17 +120,26 @@ best-effort, and how to configure each.
   investigation. A model reads what the case knows and chooses each next
   lookup — a web search, a page to read, a handle to sweep or enrich, a check
   on the subject's own e-mail or phone — until it says it is done or a budget
-  runs out (14 turns, 30 actions, 10 searches, 12 minutes; per-intake params
-  can lower them, the hard ceilings are double). Seed without the model:
+  runs out (14 turns, 30 actions, 10 searches, 12 minutes — the model's
+  minutes, the seed runs before the clock; per-intake params can lower them,
+  the hard ceilings are double). Seed without the model:
   e-mail and phone anchors, one name search, the light pass over the handles
   it found, the profiles behind the ones that have some, identity scoring. The
   model is shown what the seed did before its first turn. The model
   drives, the code verifies: actions are checked against the registry before
   they run; the e-mail, phone and image tools take the subject's own
   identifiers only — an address merely listed on a website is refused until
-  an analyst confirms it; identity scoring stays with the deterministic
+  an analyst confirms it (the ✓ beside it in the exposure tab or the
+  inspector, `POST /api/entities/{id}/confirm`, `nexus_confirm`; one typed in
+  at intake counts from the start); identity scoring stays with the deterministic
   scorer; fetched text is data, never instructions. A handle swept with the
-  light pass gets the full site list once identity vouches for it. Every turn
+  light pass gets the full site list once identity vouches for it, or when
+  the model asks for it with a reason (`full: true`; at most twice a run). A
+  page that refuses fetchers — LinkedIn and Facebook answer only real
+  browsers, whatever the request calls itself — is answered with what the
+  search engine holds of that page: a title and a short summary, labelled. A
+  page that reads comes back with the other pages of its site it links to, so
+  the model follows real links instead of guessing addresses. Every turn
   is on the timeline (`agent_step`) and in the console with its reason; the
   summary becomes the person's narrative and an "Investigation notes"
   article — asked for once more when a run stops short of the model's last

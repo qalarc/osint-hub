@@ -74,6 +74,23 @@ pub fn emails_of(g: &nexus_core::Graph, person_id: &str) -> Vec<Entity> {
         .collect()
 }
 
+/// A `uses` edge joins the person and the identifier, whoever drew it.
+pub fn joined_by_use(g: &nexus_core::Graph, person_id: &str, id: &str) -> bool {
+    g.edges
+        .iter()
+        .any(|r| r.rel == "uses" && ((r.src == person_id && r.dst == id) || (r.dst == person_id && r.src == id)))
+}
+
+/// Given for the person at intake: a `uses` edge between them that intake
+/// drew. That word stands whatever a later step stamped on the identifier.
+pub fn given_at_intake(g: &nexus_core::Graph, person_id: &str, id: &str) -> bool {
+    g.edges.iter().any(|r| {
+        r.rel == "uses"
+            && ((r.src == person_id && r.dst == id) || (r.dst == person_id && r.src == id))
+            && r.source.as_deref() == Some("intake")
+    })
+}
+
 fn platforms_of(g: &nexus_core::Graph, handle_id: &str) -> Vec<String> {
     profiles_of(g, handle_id)
         .iter()
@@ -283,6 +300,18 @@ pub fn score(
         if !registrations.is_empty() && overlaps(&hits, &registrations) > 0 {
             signal(&mut signals, "email registered on a platform this handle is on".into(), 25);
         }
+        // the strongest link an address gives: the subject's own e-mail signs
+        // this account's commits — whoever runs the account holds that address.
+        // An address merely listed on a website gives no such word.
+        if let Some(addr) = c.data.get("linked_via").and_then(Value::as_str).and_then(|v| v.strip_prefix("github-commits:")) {
+            let own = emails_of(g, &person.id).into_iter().any(|e| {
+                e.label.eq_ignore_ascii_case(addr)
+                    && (e.data.get("origin").and_then(Value::as_str) != Some("derived") || given_at_intake(g, &person.id, &e.id))
+            });
+            if own {
+                signal(&mut signals, format!("the subject's own e-mail {addr} signs this account's commits"), 40);
+            }
+        }
 
         // name tokens inside the handle — and the strongest naming evidence
         // there is: the handle IS the name ("brendaneich" for Brendan Eich)
@@ -457,6 +486,40 @@ mod tests {
         assert!(derived.score < 45, "a different person's name on the profile must cap it: {derived:?}");
         let bare = scored.iter().find(|s| s.label == "brown").unwrap();
         assert_eq!(bare.verdict, "noise", "{bare:?}");
+    }
+
+    /// The strongest link an address gives: the subject's own e-mail signs an
+    /// account's commits. An address a website merely listed gives no such word.
+    #[test]
+    fn an_account_the_subjects_own_address_signs_commits_for_is_theirs() {
+        let store = nexus_core::Store::open_memory().unwrap();
+        let c = store.create_case("t", "", &[]).unwrap();
+        let person = store.add_entity(&c.id, NewEntity::new(EType::Person, "Alexei Brown")).unwrap().entity;
+        let mk = |etype, label: &str, data: Value| {
+            store.add_entity(&c.id, NewEntity::new(etype, label).with_data(data)).unwrap().entity
+        };
+        let mut nodes = vec![person.clone()];
+        let mut edges = Vec::new();
+        for (login, addr, origin) in [("team-qalarc", "team@qalarc.com", "provided"), ("info-user", "info@example.org", "derived")] {
+            let mail = mk(EType::Email, addr, json!({"origin": origin}));
+            let h = mk(EType::Username, login, json!({"origin": "linked", "linked_via": format!("github-commits:{addr}")}));
+            for e in [
+                store.add_relation(NewRelation::new(&c.id, &person.id, &mail.id, "uses")).unwrap(),
+                store.add_relation(NewRelation::new(&c.id, &person.id, &h.id, "uses")).unwrap(),
+            ] {
+                edges.push(e);
+            }
+            nodes.extend([mail, h]);
+        }
+        let g = Graph { nodes, edges };
+        let scored = score(&g, &person, None, &[], &[], &handles_of(&g, &person.id));
+        let by = |l: &str| scored.iter().find(|s| s.label == l).unwrap();
+        let own = by("team-qalarc");
+        assert!(own.signals.iter().any(|s| s["signal"] == "the subject's own e-mail team@qalarc.com signs this account's commits"), "{own:?}");
+        assert_eq!(own.verdict, "likely-match", "{own:?}");
+        let listed = by("info-user");
+        assert!(listed.signals.iter().all(|s| s["signal"].as_str().is_none_or(|t| !t.contains("signs this account's commits"))), "{listed:?}");
+        assert!(listed.score < 75, "{listed:?}");
     }
 
     #[test]

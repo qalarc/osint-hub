@@ -203,7 +203,8 @@ lines: `{"type":"case_updated|task_update|entity_added","case_id":...,...}`.
   phones?, domains?, images?, location?, notes?, hub_job? | hub_snapshot?, run?,
   driver?, agent?}` → 201 `{person:{id,label}|null, entities:[{id,etype,label,created}],
   task_id|null, note}`. Every identifier is recorded and linked to the person
-  (`uses`, 0.9 — the analyst vouched for it); `hub_job` pulls a finished hub
+  (`uses`, 0.9 — the analyst vouched for it) and stamped `origin: "provided"`;
+  re-submitting an address a website had listed confirms it; `hub_job` pulls a finished hub
   scan by id, `hub_snapshot` ingests one in hand (the hub UI, the lite engine).
   `run:true` queues an investigation on the person, or `link_names` on the
   first handle when no name was given. `driver` picks the investigation:
@@ -244,6 +245,14 @@ for everything but health instead.
 - `PATCH /api/entities/{id}` `{label?,data?,pinned?,confidence?}` → `{"entity":E}`
 - `DELETE /api/entities/{id}` → `{"ok":true}`
 - `POST /api/entities/{id}/merge` `{other:"e_2"}` → `{"entity":E}`
+- `POST /api/entities/{id}/confirm` `{person_id?}` → `{"entity":E,"person":{id,label},"already":bool}`
+  — the analyst says an identifier on file is the subject's own (one with
+  `origin: "derived"`: listed on a website, or guessed by a name search). It is
+  stamped `origin: "provided"` and joined to the person by an intake `uses`
+  edge, and the e-mail and phone classes examine it. Without `person_id` the
+  person is the one joined to it, else the case's only one; 400 for a
+  non-identifier, or when nobody clearly owns it. A `confirm` event goes on
+  the timeline.
 - `POST /api/relations` `{case_id,src,dst,rel,weight?,confidence?,source?,evidence?}` → 201 `{"relation":R}`
 - `DELETE /api/relations/{id}` → `{"ok":true}`
 - `POST /api/evidence` `{case_id,subject,kind,title?,url?,snippet?,raw?,confidence?}` → 201 `{"evidence":V}`
@@ -273,7 +282,8 @@ for everything but health instead.
     at once, saying the ordered one runs without it. Params
     `{max_turns?, max_actions?, max_searches?, max_minutes?, tools?, seed_names?}`
     — a budget may only lower the default (14 turns, 30 actions, 10 searches,
-    12 minutes); `tools` narrows the toolset; `seed_names:false` skips the
+    12 minutes — the model's minutes: the seed runs before the clock starts);
+    `tools` narrows the toolset; `seed_names:false` skips the
     seed's name search; `seed_sweep:false` leaves what it found unswept. Every turn is a timeline event `agent_step` (reason,
     actions) and a task-log line; the run ends with an `agent` event on the
     timeline and the model's summary as the person's narrative (blurb + article
@@ -444,8 +454,14 @@ pub async fn serve(cfg: Config) -> anyhow::Result<()>; // bind 127.0.0.1:NEXUS_P
   `raw.source:"web_search"`, `raw.jev:{about_subject, confidence}|null` —
   Jev's `noul` grades each when a Jev key is set, ≥0.8 counts as about the
   subject), `read_page {url}` (evidence `page`; ≤6000 chars returned;
-  e-mails, phones and accounts the page publishes are reported, not filed),
-  `search_name {name}`, `sweep_handle {handle}`, `enrich_profile {handle}`,
+  e-mails, phones and accounts the page publishes are reported, not filed, and
+  so are the other pages of its site it links to (`pages`) — to follow, not to
+  guess addresses from; a
+  page that refuses fetchers — LinkedIn and Facebook answer only real
+  browsers — is answered with what the search engine holds of that exact page,
+  a title and a short summary, `from: "search_engine"`),
+  `search_name {name}`, `sweep_handle {handle, full?}` (the model may ask for the full site list on a
+  reason of its own — at most twice a run, never twice for one handle), `enrich_profile {handle}`,
   `pivot_sites {}`, `check_email {email}`, `phone_facts {phone}`,
   `reverse_image {url}`. Each result's grading (when a Jev key is set) is
   told what the case knows that tells the subject from a namesake — a
@@ -454,7 +470,9 @@ pub async fn serve(cfg: Config) -> anyhow::Result<()>; // bind 127.0.0.1:NEXUS_P
   Policy — the subject only. The e-mail, phone and image tools take the
   subject's *own* identifiers: given for them, or published by a profile or
   site of theirs. One with `origin: "derived"` — merely listed on a website,
-  vouched for by nobody — is refused, in the seed as in the tools (the
+  vouched for by nobody — is refused, in the seed as in the tools, until an
+  analyst confirms it (`POST /api/entities/{id}/confirm`, the workbench's ✓,
+  `nexus_confirm`) (the
   exposure read already discounted such addresses; the ordered `investigate`
   still checks every address on file at its step ①). A swept or enriched
   handle is one the case shows or a plain guess (≤6 guessed per run), never

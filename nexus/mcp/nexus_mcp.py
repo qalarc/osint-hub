@@ -236,6 +236,24 @@ def nexus_link(
 
 
 @mcp.tool()
+def nexus_confirm(entity_id: str, person_id: str = "") -> dict:
+    """Say an identifier on file is the subject's own — an address a website
+    listed, or a handle a name search guessed (origin "derived"). Until
+    somebody does, the exposure read leaves it alone and the e-mail and
+    phone tools refuse it. Stamps it origin "provided" and joins it to the
+    person; person_id is optional when one person is on file or one is
+    clearly joined to it. Confirming makes it eligible, not checked: follow
+    with nexus_task_run(kind="email_waterfall") on the address, or
+    hub_scan {scan: "phone", value} on a number. The workbench's ✓ queues
+    that check itself."""
+    return _req(
+        "POST",
+        f"/api/entities/{entity_id}/confirm",
+        {"person_id": person_id} if person_id else {},
+    )
+
+
+@mcp.tool()
 def nexus_graph(case_id: str) -> dict:
     """Compact graph view of a case: nodes (id, etype, label, pinned) + edges
     (src, dst, rel, source). For deeper analysis use nexus_pivots /
