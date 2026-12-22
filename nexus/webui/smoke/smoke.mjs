@@ -517,6 +517,24 @@ async function run() {
   check('laya: analysis bottom note mentions dataset export script',
     (await textOf('.laya-note')).includes('laya_export_dataset.py'));
 
+  // ---------------------------------------------------------------- K. confirm an address
+  await click('.tab[data-tab="exposure"]');
+  await waitFor(`!!document.querySelector('.expo-confirm button')`, 'a ✓ beside an address only a website vouched for');
+  check('exposure: an unconfirmed address is offered with a ✓',
+    (await textOf('.expo-confirm button')).includes('✓ alex.brown@example.org'));
+  await click('.expo-confirm button');
+  await waitFor(`!document.querySelector('.expo-confirm button')`, 'the offer is gone once confirmed');
+  check('exposure: the offer is gone once the address is confirmed', true);
+  check('exposure: confirming posts /entities/{id}/confirm for the person',
+    reqSeen('/confirm', 'POST') && reqBodyLast('/confirm', 'POST')?.person_id === 'e-person',
+    JSON.stringify(reqBodies('/confirm', 'POST')));
+  let queued = null;
+  for (let i = 0; i < 30 && !queued; i++) {
+    queued = reqBodies('/tasks', 'POST').find((b) => b?.kind === 'email_waterfall' && b?.target === 'e-email2');
+    if (!queued) await sleep(100);
+  }
+  check('exposure: confirming an address queues its check (email_waterfall on it)', !!queued);
+
   // ---------------------------------------------------------------- done
   check('no uncaught page exceptions during suite', pageErrors.length === 0, pageErrors.join(' | ').slice(-300));
 }

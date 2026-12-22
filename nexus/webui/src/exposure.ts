@@ -7,11 +7,12 @@
  */
 import { api, type ExposureReport } from './api';
 import { clear, downloadText, emptyState, fmtTs, h, toast, truncate } from './dom';
-import type { Entity } from './types';
+import type { Entity, Task } from './types';
 
 export interface ExposureCallbacks {
   caseId(): string | null;
   entities(): Entity[];
+  taskStarted(task: Task): void;
 }
 
 const KIND: Record<string, string> = { name: '👤', account: '@', website: '⌂', email: '✉', phone: '☎' };
@@ -100,6 +101,31 @@ export class ExposurePane {
     }
   }
 
+  /** The analyst says an address on file is the subject's own. Confirming it
+   *  makes it eligible, not checked: the check that covers it is queued too. */
+  private async confirm(u: { id: string; label: string; etype: string }): Promise<void> {
+    const cid = this.cb.caseId();
+    const pid = this.sel.value;
+    if (!cid || !pid) return;
+    try {
+      const out = await api.confirm(u.id, pid);
+      if (out.already) {
+        toast(`${u.label} was already the subject's`);
+      } else {
+        toast(`${u.label} confirmed as the subject's — checking it now; ↻ reads the case again once it has run`);
+        const body = u.etype === 'phone'
+          ? { kind: 'hub_scan', target: u.id, params: { scan: 'phone', value: u.label } }
+          : { kind: 'email_waterfall', target: u.id, params: {} };
+        void api.createTask(cid, body)
+          .then((t) => this.cb.taskStarted(t))
+          .catch((e) => toast(`confirmed, but its check could not be queued: ${e instanceof Error ? e.message : String(e)}`, 'error'));
+      }
+      void this.load();
+    } catch (e) {
+      toast(`could not confirm ${u.label}: ${e instanceof Error ? e.message : String(e)}`, 'error');
+    }
+  }
+
   private async download(): Promise<void> {
     const cid = this.cb.caseId();
     const pid = this.sel.value;
@@ -182,14 +208,24 @@ export class ExposurePane {
 
     // ---- by class ---------------------------------------------------------
     this.bodyEl.append(h('h3', { class: 'expo-h' }, 'Exposure by class'));
+    // a class left unexamined for want of a confirmed address: the addresses on file, each with its ✓
+    const onFile = r.unconfirmed ?? [];
     this.bodyEl.append(h('div', { class: 'expo-classes' }, r.classes.map((c) => {
       const pct = c.score === null ? 0 : Math.max(0, Math.min(100, c.score));
       const state = c.outcome === 'exposed' ? String(c.score) : c.outcome === 'clear' ? 'clear' : 'not examined';
+      const offers = c.outcome === 'not_checked' && (c.needs ?? '').startsWith('only unconfirmed') ? onFile : [];
       return h('div', { class: 'expo-class', title: c.question },
         h('div', { class: 'expo-class-name' }, c.name),
         h('div', { class: 'expo-class-mid' },
           h('div', { class: `expo-bar expo-${c.outcome}` }, h('i', { style: `width:${pct}%` })),
           h('div', { class: 'muted small' }, c.outcome === 'not_checked' && c.needs ? `not examined — ${c.needs}` : c.summary),
+          offers.length
+            ? h('div', { class: 'expo-confirm' }, ...offers.map((u) => h('button', {
+                class: 'btn btn-sm', type: 'button',
+                title: `say ${u.label} is the subject's own — it is then counted as theirs and examined`,
+                onclick: () => void this.confirm(u),
+              }, `✓ ${truncate(u.label, 36)}`)))
+            : null,
         ),
         h('div', { class: `expo-class-state expo-${c.outcome}` }, state),
       );

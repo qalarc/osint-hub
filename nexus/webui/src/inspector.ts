@@ -679,6 +679,32 @@ export class Inspector {
     );
   }
 
+  /** The analyst vouches for an identifier a website listed: it becomes the subject's own. */
+  private async confirm(e: Entity): Promise<void> {
+    if (!this.cb.caseId()) { toast('no case selected', 'warn'); return; }
+    try {
+      const out = await api.confirm(e.id);
+      if (out.already) {
+        toast(`${e.label} was already the subject's`);
+      } else {
+        toast(`${e.label} confirmed as the subject's — checking it now`);
+        // eligible is not checked: queue what covers it
+        const caseId = this.cb.caseId();
+        const kind = String(e.etype);
+        if (caseId && (kind === 'email' || kind === 'phone')) {
+          const params = kind === 'phone' ? { scan: 'phone', value: e.label } : {};
+          void guarded(api.createTask(caseId, { kind: kind === 'phone' ? 'hub_scan' : 'email_waterfall', target: e.id, params }).then((t) => {
+            this.cb.taskStarted(t);
+            return t;
+          }));
+        }
+      }
+      this.cb.graphChanged();
+    } catch (err) {
+      toast(`could not confirm: ${err instanceof Error ? err.message : String(err)}`, 'error');
+    }
+  }
+
   // ------------------------------------------------------------- actions
   private actionsSection(e: Entity): HTMLElement {
     const caseId = this.cb.caseId();
@@ -744,6 +770,14 @@ export class Inspector {
         title: 'email waterfall — registrations → profiles → handles, each scored for identity',
         onclick: () => post('email_waterfall', {}, 'email_waterfall queued'),
       }, '◈ email waterfall'));
+    }
+    // listed on a website or guessed by a name search: the analyst can vouch for it
+    if (['username', 'alias', 'email', 'phone', 'image', 'domain'].includes(String(e.etype)) && e.data?.origin === 'derived') {
+      actionButtons.push(h('button', {
+        class: 'btn btn-sm', type: 'button',
+        title: 'say this is the subject\'s own — a website listed it or a name search guessed it; confirmed, it counts in the exposure read and the next investigation checks it',
+        onclick: () => void this.confirm(e),
+      }, '✓ the subject\'s'));
     }
     if (String(e.etype) === 'person') {
       actionButtons.push(h('button', {

@@ -188,7 +188,26 @@ impl Assessor<'_> {
     /// E-mail addresses that are the person's as far as the case shows — not
     /// guesses taken from an organisation's site or a site naming somebody else.
     fn personal_emails(&self) -> Vec<Entity> {
-        self.emails().into_iter().filter(|e| e.data.get("origin").and_then(Value::as_str) != Some("derived")).collect()
+        // typed in at intake counts, whatever a later step stamped on it
+        self.emails()
+            .into_iter()
+            .filter(|e| e.data.get("origin").and_then(Value::as_str) != Some("derived") || identity::given_at_intake(self.g, &self.person.id, &e.id))
+            .collect()
+    }
+
+    /// Addresses and numbers on file that only a website vouched for: on the
+    /// case, left alone by every check until the analyst confirms one
+    /// (`POST /api/entities/{id}/confirm`).
+    fn unconfirmed(&self) -> Vec<Entity> {
+        self.g
+            .nodes
+            .iter()
+            .filter(|n| matches!(n.etype.as_str(), "email" | "phone"))
+            .filter(|n| identity::joined_by_use(self.g, &self.person.id, &n.id))
+            .filter(|n| !identity::given_at_intake(self.g, &self.person.id, &n.id))
+            .filter(|n| n.data.get("origin").and_then(Value::as_str) == Some("derived"))
+            .cloned()
+            .collect()
     }
 
     /// Why no e-mail class could be examined.
@@ -971,6 +990,11 @@ impl Assessor<'_> {
                 .filter(|(_, r)| !examined(r))
                 .map(|(c, r)| json!({"class": c.id, "name": c.name, "needs": r.needs}))
                 .collect::<Vec<_>>(),
+            "unconfirmed": self
+                .unconfirmed()
+                .iter()
+                .map(|e| json!({"id": e.id, "label": e.label, "etype": e.etype}))
+                .collect::<Vec<_>>(),
             "note": "A heuristic read of what is on file in this case: each point traces to a finding, each finding to evidence. A class marked not examined is not clean.",
         })
     }
@@ -1145,6 +1169,38 @@ mod tests {
         let r = assess(&store, &case, &p.id).unwrap();
         assert_eq!(class(&r, "web")["outcome"], "not_checked");
         assert!(class(&r, "web")["needs"].as_str().unwrap().contains("JEV_API_KEY"));
+    }
+
+    #[test]
+    fn an_address_typed_in_at_intake_stays_the_subjects_whatever_a_later_step_stamped() {
+        let (store, case) = setup();
+        let p = ent(&store, &case, EType::Person, "Alexei Brown", json!({}));
+        // intake drew the edge; a website pivot then re-labelled the address as its own find
+        let mail = ent(
+            &store,
+            &case,
+            EType::Email,
+            "team@qalarc.com",
+            json!({"origin": "derived", "registrations": ["protonmail.ch"], "scanned_at": "2026-12-22T00:00:00Z"}),
+        );
+        store
+            .add_relation(NewRelation::new(&case, &p.id, &mail.id, "uses").with_confidence(0.9).with_source("intake"))
+            .unwrap();
+        let r = assess(&store, &case, &p.id).unwrap();
+        let by_name = |r: &Value, name: &str| r["classes"].as_array().unwrap().iter().find(|c| c["name"] == name).cloned().unwrap();
+        assert_eq!(by_name(&r, "E-mail registrations")["outcome"], "exposed", "{r}");
+        assert!(r["unconfirmed"].as_array().unwrap().is_empty(), "nothing left to confirm: {r}");
+
+        // without that word from the analyst it is a website's claim, and stays unexamined
+        let (store, case) = setup();
+        let p = ent(&store, &case, EType::Person, "Alexei Brown", json!({}));
+        let mail = ent(&store, &case, EType::Email, "info@example.org", json!({"origin": "derived", "registrations": ["x.com"]}));
+        store
+            .add_relation(NewRelation::new(&case, &p.id, &mail.id, "uses").with_confidence(0.5).with_source("website"))
+            .unwrap();
+        let r = assess(&store, &case, &p.id).unwrap();
+        assert_eq!(by_name(&r, "E-mail registrations")["outcome"], "not_checked", "{r}");
+        assert_eq!(r["unconfirmed"][0]["label"], "info@example.org", "listed for the analyst to confirm: {r}");
     }
 
     #[test]

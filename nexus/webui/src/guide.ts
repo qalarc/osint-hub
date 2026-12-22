@@ -104,14 +104,17 @@ and, with "run the investigation now" ticked, queues an investigation. The
   model reads what the case knows and chooses each next lookup: a web search,
   a page to read, a handle to sweep or enrich, a check on the subject's own
   e-mail or phone. It stops when it says it is done, when its budget runs out
-  (14 turns, 30 actions, 10 searches, 12 minutes — each can be lowered per
-  intake with \`agent: {max_turns, …}\`), or after two turns that did
+  (14 turns, 30 actions, 10 searches, 12 minutes of the model's own time —
+  each can be lowered per intake with \`agent: {max_turns, …}\`), or after two turns that did
   nothing new. Its summary becomes the person's narrative and an "Investigation
   notes" article — asked for once more when a run stops short, else written
   by NEXUS from the record and labelled so; every turn's reason is on the
   timeline (\`agent_step\`) and in the console. Only the subject's own
   addresses and numbers are checked: one merely listed on a website is left
-  alone until an analyst confirms it. On a person's inspector this is
+  alone until an analyst confirms it — the ✓ beside it in the Exposure tab or
+  on its inspector. A page that refuses to be read (LinkedIn and Facebook
+  answer only real browsers) comes back as what the search engine holds of it:
+  a title and a short summary. On a person's inspector this is
   "✦ investigate (LLM)".
 
 **Automatic**, the default, is LLM-led where a model key is configured and
@@ -169,6 +172,13 @@ silently rewritten.
   laya-ranked leads.
 - **Story** — Dossier.md and the article brief, with copy / download buttons
   and push-to-archon.
+- **Exposure** — what a stranger can learn about the selected person, read off
+  the case: a score, the chain from the bare name to the most private fact on
+  file, findings with a fix, and every exposure class marked examined, clear
+  or not examined — never clean unless something looked. Where a class waits
+  on an address only a website vouched for, the addresses on file are listed
+  with a ✓: confirm one as the subject's own to have it examined. "⇩ report"
+  downloads the assessment as Markdown.
 
 ## Desktop & hosting
 

@@ -1438,7 +1438,10 @@ async fn t34_the_seed_sweeps_what_the_name_search_founds() {
     assert_eq!(*scans.lock().unwrap(), vec![("username".to_string(), "qalarc".to_string(), vec!["sherlock".to_string()])]);
     let requests = model.lock().unwrap().requests.clone();
     let first = user_message(&requests[0]);
-    assert!(first.contains("\n  qalarc — ") && first.contains("1 profile(s) from a light pass; 0 profile(s) read"), "the first turn sees profiles: {first}");
+    assert!(
+        first.contains("\n  qalarc — ") && first.contains("1 profile(s) from a light pass") && first.contains("0 profile(s) read"),
+        "the first turn sees profiles: {first}"
+    );
     assert!(log_lines(&done).iter().any(|l| l.contains("seed — where those 1 handle(s) exist")), "{:?}", log_lines(&done));
     // … and the profiles behind it are read before the first turn too, so
     // identity has a name to score; the model is told both, and does not repeat them
@@ -1495,6 +1498,140 @@ async fn t35_real_answers_that_came_back_empty_are_findings_not_dead_ends() {
         assert_eq!(h["data"]["swept_fast"], true, "{label}: {}", h["data"]);
         assert!(h["data"]["swept_at"].is_string(), "{label}: {}", h["data"]);
     }
+}
+
+#[tokio::test]
+async fn t36_the_model_may_ask_for_a_full_sweep_twice_at_most_and_never_twice_for_one_handle() {
+    let dir = tempdir();
+    let (hub, scans) = spawn_recording_hub(true).await;
+    let (glm, model) = spawn_mock_glm(&[
+        r#"{"reason":"a plain spelling of the name","actions":[{"tool":"sweep_handle","args":{"handle":"qalarc"}}]}"#,
+        r#"{"reason":"a reason to go deeper, then once more, then another handle","actions":[{"tool":"sweep_handle","args":{"handle":"qalarc","full":true}},{"tool":"sweep_handle","args":{"handle":"qalarc","full":true}},{"tool":"sweep_handle","args":{"handle":"abrown","full":true}}]}"#,
+        r###"{"reason":"done","done":true,"summary":"## Notes\n\nOne full sweep."}"###,
+    ])
+    .await;
+    let mut cfg = test_config(&dir);
+    cfg.connectors.hub_url = hub;
+    cfg.connectors.glm_api_key = Some("test-key".into());
+    cfg.connectors.glm_api_base = glm;
+    let base = spawn_app(cfg).await;
+    let (id, pid) = person_case(&base).await;
+    let t = api(&base, "POST", &format!("/api/cases/{id}/tasks"), Some(json!({
+        "kind": "agent_investigate", "target": pid, "params": {"seed_names": false}
+    })))
+    .await;
+    let done = wait_task(&base, t["task"]["id"].as_str().unwrap()).await;
+    assert_eq!(done["status"], "done", "{done}");
+    let scans = scans.lock().unwrap().clone();
+    let tools: Vec<Vec<String>> = scans.iter().map(|s| s.2.clone()).collect();
+    // the light pass; the full list when asked; nothing more for that handle; a new handle starts light
+    assert_eq!(tools, vec![vec!["sherlock"], vec!["sherlock", "maigret"], vec!["sherlock"]], "{scans:?}");
+    let logs = log_lines(&done);
+    assert!(logs.iter().any(|l| l.contains("swept qalarc with the full site list")), "{logs:?}");
+    assert!(logs.iter().any(|l| l.contains("swept earlier — 1 profile(s) on file")), "{logs:?}");
+    let requests = model.lock().unwrap().requests.clone();
+    assert!(
+        user_message(&requests[1]).contains("full: true on sweep_handle gives the full site list"),
+        "the model is told it can ask: {}",
+        user_message(&requests[1])
+    );
+}
+
+#[tokio::test]
+async fn t38_confirming_an_address_a_website_listed_makes_it_the_subjects() {
+    let dir = tempdir();
+    let base = spawn_app(test_config(&dir)).await;
+    let r = api(&base, "POST", "/api/intake", Some(json!({"case_name": "site", "subject": {"name": "Alexei Brown"}}))).await;
+    let (case, person) = (r["case"]["id"].as_str().unwrap().to_string(), r["person"]["id"].as_str().unwrap().to_string());
+    // a website pivot's find: on file, vouched for by nobody
+    let m = api(&base, "POST", &format!("/api/cases/{case}/entities"), Some(json!({
+        "etype": "email", "label": "info@example.org",
+        "data": {"origin": "derived", "registrations": ["x.com"], "scanned_at": "2026-12-22T00:00:00Z"}
+    })))
+    .await;
+    let mail = m["entity"]["id"].as_str().unwrap().to_string();
+    api(&base, "POST", "/api/relations", Some(json!({"case_id": case, "src": person, "dst": mail, "rel": "uses", "confidence": 0.5, "source": "website"}))).await;
+    let read = api(&base, "GET", &format!("/api/cases/{case}/exposure?person={person}"), None).await;
+    let class = |r: &Value, id: &str| r["classes"].as_array().unwrap().iter().find(|c| c["id"] == id).cloned().unwrap();
+    assert_eq!(class(&read, "registrations")["outcome"], "not_checked", "{read}");
+    assert_eq!(read["unconfirmed"][0]["label"], "info@example.org", "{read}");
+
+    // the analyst's word
+    let c = api(&base, "POST", &format!("/api/entities/{mail}/confirm"), Some(json!({"person_id": person}))).await;
+    assert_eq!(c["_status"], 200, "{c}");
+    assert_eq!(c["already"], false);
+    assert_eq!(c["entity"]["data"]["origin"], "provided");
+    assert_eq!(c["entity"]["data"]["registrations"][0], "x.com", "the rest of what is on file stays: {c}");
+    let g = api(&base, "GET", &format!("/api/cases/{case}/graph"), None).await;
+    assert!(
+        g["edges"].as_array().unwrap().iter().any(|e| e["src"] == person && e["dst"] == mail && e["rel"] == "uses"),
+        "joined to the person: {g}"
+    );
+    let read = api(&base, "GET", &format!("/api/cases/{case}/exposure?person={person}"), None).await;
+    assert_eq!(class(&read, "registrations")["outcome"], "exposed", "{}", read);
+    assert!(read["unconfirmed"].as_array().unwrap().is_empty(), "{read}");
+    let tl = api(&base, "GET", &format!("/api/cases/{case}/timeline"), None).await;
+    assert!(tl["events"].as_array().unwrap().iter().any(|e| e["kind"] == "confirm"), "{tl}");
+
+    // once given, it stays given
+    let c = api(&base, "POST", &format!("/api/entities/{mail}/confirm"), Some(json!({}))).await;
+    assert_eq!(c["already"], true, "{c}");
+    // a person is not an identifier
+    let c = api(&base, "POST", &format!("/api/entities/{person}/confirm"), Some(json!({}))).await;
+    assert_eq!(c["_status"], 400, "{c}");
+    // two persons on file, the address joined to neither: it asks
+    api(&base, "POST", &format!("/api/cases/{case}/entities"), Some(json!({"etype": "person", "label": "Sam Doe"}))).await;
+    let other = api(&base, "POST", &format!("/api/cases/{case}/entities"), Some(json!({"etype": "email", "label": "sam@example.net", "data": {"origin": "derived"}}))).await;
+    let c = api(&base, "POST", &format!("/api/entities/{}/confirm", other["entity"]["id"].as_str().unwrap()), Some(json!({}))).await;
+    assert_eq!(c["_status"], 400, "{c}");
+    assert!(c["error"].as_str().unwrap().contains("person_id"), "{c}");
+}
+
+#[tokio::test]
+async fn t37_an_address_typed_in_at_intake_is_the_subjects_and_stays_so() {
+    let dir = tempdir();
+    let (hub, scans) = spawn_recording_hub(true).await;
+    let (glm, _model) = spawn_mock_glm(&[r###"{"reason":"done","done":true,"summary":"## Notes\n\nChecked."}"###]).await;
+    let mut cfg = test_config(&dir);
+    cfg.connectors.hub_url = hub;
+    cfg.connectors.glm_api_key = Some("test-key".into());
+    cfg.connectors.glm_api_base = glm;
+    let base = spawn_app(cfg).await;
+    let r = api(&base, "POST", "/api/intake", Some(json!({"case_name": "intake", "subject": {
+        "name": "Alexei Brown", "emails": ["team@qalarc.com"], "phones": ["+61425228338"]
+    }})))
+    .await;
+    let (id, pid) = (r["case"]["id"].as_str().unwrap().to_string(), r["person"]["id"].as_str().unwrap().to_string());
+    let ids = r["entities"].as_array().unwrap();
+    let mail = ids.iter().find(|e| e["etype"] == "email").expect("the address is recorded")["id"].as_str().unwrap().to_string();
+    let phone = ids.iter().find(|e| e["etype"] == "phone").expect("the number is recorded")["id"].as_str().unwrap().to_string();
+    for entity in [&mail, &phone] {
+        let e = api(&base, "GET", &format!("/api/entities/{entity}"), None).await;
+        assert_eq!(e["entity"]["data"]["origin"], "provided", "{}", e["entity"]["data"]);
+    }
+
+    // a website pivot re-labelled the address, as it did before intake said whose it was
+    let mut data = api(&base, "GET", &format!("/api/entities/{mail}"), None).await["entity"]["data"].clone();
+    data["origin"] = json!("derived");
+    api(&base, "PATCH", &format!("/api/entities/{mail}"), Some(json!({"data": data}))).await;
+
+    // giving it again at intake confirms it
+    let again = api(&base, "POST", &format!("/api/cases/{id}/intake"), Some(json!({"name": "Alexei Brown", "emails": ["team@qalarc.com"]}))).await;
+    assert_eq!(again["_status"], 201, "{again}");
+    let e = api(&base, "GET", &format!("/api/entities/{mail}"), None).await;
+    assert_eq!(e["entity"]["data"]["origin"], "provided", "re-giving it confirms it: {}", e["entity"]["data"]);
+
+    // and the investigation checks it: its own address, checked in the seed before the model is asked
+    let t = api(&base, "POST", &format!("/api/cases/{id}/tasks"), Some(json!({"kind": "agent_investigate", "target": pid, "params": {"seed_names": false}})))
+        .await;
+    let done = wait_task(&base, t["task"]["id"].as_str().unwrap()).await;
+    assert_eq!(done["status"], "done", "{done}");
+    let scans = scans.lock().unwrap().clone();
+    assert!(
+        scans.iter().any(|s| s.0 == "email" && s.1 == "team@qalarc.com") && scans.iter().any(|s| s.0 == "phone"),
+        "the address and the number were both checked: {scans:?}"
+    );
+    assert!(!log_lines(&done).iter().any(|l| l.contains("refused — team@qalarc.com")), "{:?}", log_lines(&done));
 }
 
 #[tokio::test]

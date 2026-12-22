@@ -33,7 +33,9 @@ On an instance where the operator has configured a model key, an **LLM-led
 investigation** sends to the model provider (Z.AI by default) the subject's
 name and identifiers, a digest of what has been found, the model's own search
 queries, and excerpts of the pages it chooses to read; web searches go through
-the same provider. Where a calibrated-decision key (Jev, TypeSafe AI) is
+the same provider; when a page refuses to be read, its address is sent to
+the search provider to recover the summary the search engine holds of it.
+Where a calibrated-decision key (Jev, TypeSafe AI) is
 configured, each search result's title and summary are sent to it for one
 yes/no — is this about the subject? — with a line of context already on file
 (a location, sites, confirmed accounts). What the model may do is bounded in

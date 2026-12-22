@@ -49,6 +49,8 @@ const CEILING: Budget = Budget { turns: 28, actions: 60, searches: 20, minutes: 
 const ACTIONS_PER_TURN: usize = 3;
 /// Handles the model may guess at (not shown by any tool) in one investigation.
 const GUESSED_HANDLES: usize = 6;
+/// Full sweeps the model may ask for in one investigation.
+const FULL_ASKS: u32 = 2;
 /// A verdict counts as "about the subject" from this confidence up.
 const ABOUT_CONFIDENCE: f64 = 0.8;
 /// Model calls that may fail in a row before the run gives up.
@@ -83,9 +85,9 @@ fn tools_allowlist(params: &Value) -> Option<HashSet<String>> {
 /// Tool names with the argument shape the model is told about.
 const TOOLS: &[(&str, &str)] = &[
     ("web_search", "{\"query\": string, \"domain\": optional host} — search the web. A bare name finds namesakes: add an employer, a place, a topic, or a site."),
-    ("read_page", "{\"url\": string} — read a public page. Returns its text and the e-mails, phone numbers and accounts it publishes (reported, not filed as the subject's)."),
+    ("read_page", "{\"url\": string} — read a public page. Returns its text, the e-mails, phone numbers and accounts it publishes (reported, not filed as the subject's), and the other pages of its site it links to — follow those rather than guessing addresses. A page that refuses fetchers (a login-walled network, for instance) is answered with what the search engine has of it — a title and a short summary, no more."),
     ("search_name", "{\"name\": string} — search the profile platforms for a name; returns the handles that publish it."),
-    ("sweep_handle", "{\"handle\": string} — check a username across platforms. A handle the case already shows, or a plain spelling of the name. One swept with a light pass gets the full site list once identity vouches for it."),
+    ("sweep_handle", "{\"handle\": string, \"full\"?: true} — check a username across platforms. A handle the case already shows, or a plain spelling of the name. One swept with a light pass gets the full site list once identity vouches for it; \"full\": true asks for it when you have a reason identity has not caught (at most 2 per investigation)."),
     ("enrich_profile", "{\"handle\": string} — read the profiles behind a handle on file: name, avatar, website, employer, published e-mail, linked accounts. A handle with no profile has nothing to read."),
     ("pivot_sites", "{} — read the websites the subject's profiles list: contact details, and the accounts the owner claims."),
     ("check_email", "{\"email\": string} — registrations, linked accounts, public commit history and stealer logs, for an address of the subject's own: one given for them or published by their profiles. An address merely found on a website cannot be checked."),
@@ -317,9 +319,11 @@ impl ToolOut {
 
 /// A page this run already asked for.
 enum Page {
-    Read { title: String, text: String },
+    Read { title: String, text: String, pages: Vec<(String, String)> },
     /// why it could not be read — asking again will not change that
     Failed(String),
+    /// refused the fetcher; what the search engine has of it, when it has anything
+    Refused { why: String, snippet: Option<(String, String)> },
 }
 
 struct Ctx<'a> {
@@ -342,6 +346,8 @@ struct Ctx<'a> {
     read: HashMap<String, Page>,
     names_searched: HashSet<String>,
     guessed: usize,
+    /// full sweeps the model has asked for
+    full_asks: u32,
     stale: u32,
     /// model calls that failed in a row
     failures: u32,
@@ -361,7 +367,8 @@ impl Ctx<'_> {
 
 /// `POST /api/cases/{id}/tasks {kind: "agent_investigate"}` on a person.
 /// Params: `max_turns`, `max_actions`, `max_searches`, `max_minutes` (each
-/// capped at its ceiling), `tools` (which tools the model may use),
+/// capped at its ceiling; the minutes are the model's — the seed runs before
+/// the clock starts), `tools` (which tools the model may use),
 /// `seed_names` (false: no name search before the first turn), `seed_sweep`
 /// (false: the seed does not sweep what the name search found).
 pub async fn run(
@@ -412,6 +419,7 @@ pub async fn run(
         read: HashMap::new(),
         names_searched: HashSet::new(),
         guessed: 0,
+        full_asks: 0,
         stale: 0,
         failures: 0,
     };
@@ -422,7 +430,7 @@ pub async fn run(
     log(rec, "info", "seed — what the subject's own e-mail addresses and phone numbers say");
     let g = load(state, &rec.case_id)?;
     for email in identity::emails_of(&g, &person.id) {
-        if from_website(&email) {
+        if from_website(&g, &person.id, &email) {
             log(rec, "info", &format!("e-mail {}: listed on a website — unconfirmed, not checked", email.label));
             continue;
         }
@@ -505,6 +513,10 @@ pub async fn run(
         }
     }
     tasks::correlate(state, rec, &person);
+
+    // the clock is the model's: the seed is code with its own timeouts, and a
+    // slow scan must not starve the turns
+    ctx.started = Instant::now();
 
     // the loop
     let mut stop = String::from("the model said it was finished");
@@ -728,6 +740,39 @@ fn phones_of(g: &Graph, person_id: &str) -> Vec<Entity> {
         .collect()
 }
 
+/// What a run asked of one site, and the pages of it that the pages it read
+/// link to and nobody has asked for yet. A model told only that a page was
+/// read goes on guessing addresses; told what the page links, it follows.
+fn asked_and_linked(read: &HashMap<String, Page>, bare_host: &str) -> (Vec<String>, Vec<String>) {
+    let bare = |h: &str| h.strip_prefix("www.").unwrap_or(h).to_ascii_lowercase();
+    let asked: Vec<String> = read
+        .iter()
+        .filter(|(u, _)| bare(&host_of(u)) == bare_host)
+        .map(|(u, p)| match p {
+            Page::Read { .. } => cut(u, 70),
+            Page::Refused { .. } => format!("{} (refuses fetchers)", cut(u, 70)),
+            Page::Failed(_) => format!("{} (could not be reached)", cut(u, 70)),
+        })
+        .collect();
+    let mut linked: Vec<String> = Vec::new();
+    let mut seen: HashSet<String> = HashSet::new();
+    for (u, page) in read {
+        if bare(&host_of(u)) != bare_host {
+            continue;
+        }
+        let Page::Read { pages, .. } = page else { continue };
+        for (lu, text) in pages {
+            if read.contains_key(lu) || !seen.insert(lu.clone()) {
+                continue;
+            }
+            let t = cut(text, 40);
+            linked.push(if t.is_empty() { cut(lu, 80).to_string() } else { format!("{} ({t})", cut(lu, 80)) });
+        }
+    }
+    linked.truncate(16);
+    (asked, linked)
+}
+
 /// Every turn is on the case timeline: what the model knew, what it chose,
 /// what came of it.
 fn record_step(state: &Arc<AppState>, rec: &Arc<TaskRec>, ctx: &Ctx<'_>, turn: &Turn, actions: &[Value], model: &str) {
@@ -878,6 +923,81 @@ fn subject_context(person: &Entity, g: &Graph) -> Option<String> {
     (!parts.is_empty()).then(|| parts.join("; "))
 }
 
+/// Did the host refuse the fetcher, rather than the page simply not being there?
+fn refused(why: &str) -> bool {
+    let Some(code) = why.split("HTTP ").nth(1).and_then(|r| r.trim().split(|c: char| !c.is_ascii_digit()).next()).and_then(|c| c.parse::<u16>().ok())
+    else {
+        return false; // unreachable, or not a public address: no answer from the host at all
+    };
+    !matches!(code, 404 | 410 | 451)
+}
+
+/// Two addresses for one page: the same host and path, ignoring the scheme, a
+/// leading `www.` and the trailing slash.
+fn same_page(link: &str, url: &str) -> bool {
+    fn bare(u: &str) -> String {
+        let rest = u.split("://").nth(1).unwrap_or(u);
+        rest.strip_prefix("www.").unwrap_or(rest).trim_end_matches('/').to_ascii_lowercase()
+    }
+    bare(link) == bare(url)
+}
+
+/// The page would not be fetched. Where the host refused the fetcher (a
+/// login-walled network, a bot check), the search engine may hold a listing of
+/// that page — a title and a short summary. That is given, labelled as what it
+/// is; it costs a search.
+async fn refused_page(ctx: &mut Ctx<'_>, url: &str, why: &str) -> ToolOut {
+    let mut snippet = None;
+    let by_refusal = refused(why);
+    if by_refusal {
+        if let Some(search) = ctx.search.clone().filter(|_| ctx.searches < ctx.budget.searches) {
+            ctx.searches += 1;
+            match search.search(&ctx.state.http, url, None).await {
+                Ok(results) => {
+                    snippet = results.iter().find(|r| same_page(&r.link, url)).map(|r| {
+                        (if r.title.is_empty() { host_of(url) } else { r.title.clone() }, cut(&r.content, 1000))
+                    });
+                }
+                Err(e) => log(ctx.rec, "info", &format!("  the search engine could not be asked about {url}: {e}")),
+            }
+        }
+    }
+    let out = match &snippet {
+        Some((title, text)) => ToolOut::ok(
+            format!("the page refuses fetchers ({why}); what the search engine has of it: {} character(s)", text.chars().count()),
+            IngestCounts::default(),
+            json!({"url": url, "title": title, "summary": text, "from": "search_engine", "refused": why}),
+        ),
+        None if by_refusal => ToolOut::failed(format!("the page refuses fetchers ({why}) and the search engine has nothing more of it")),
+        None => ToolOut::failed(format!("could not read {url}: {why}")),
+    };
+    // a page that is simply gone is remembered as that; a refusal keeps what the search engine had
+    let page = match (by_refusal, snippet) {
+        (true, snippet) => Page::Refused { why: why.to_string(), snippet },
+        (false, _) => Page::Failed(why.to_string()),
+    };
+    ctx.read.insert(url.to_string(), page);
+    out
+}
+
+/// An address that lands on a page this run already asked for: answered from
+/// memory, not fetched again (/index.html lands on the home page just read).
+fn landed_before(read: &HashMap<String, Page>, final_url: &str, url: &str) -> Option<ToolOut> {
+    let dead = |note: String| {
+        let mut out = ToolOut::failed(note);
+        out.fruitless = true;
+        out
+    };
+    match read.get(final_url)? {
+        Page::Read { title, text, pages } => Some(ToolOut::known(
+            "it lands on a page read earlier in this investigation — shown again",
+            json!({"url": final_url, "title": title, "text": text, "pages": pages_json(pages)}),
+        )),
+        Page::Refused { why, .. } => Some(dead(format!("could not read {url}: it lands on {final_url}, which refuses fetchers ({why})"))),
+        Page::Failed(why) => Some(dead(format!("could not read {url}: it lands on {final_url}, which could not be reached earlier ({why})"))),
+    }
+}
+
 async fn tool_read_page(ctx: &mut Ctx<'_>, args: &Value) -> ToolOut {
     let Some(url) = str_arg(args, "url") else {
         return ToolOut::refused("read_page needs a url (string)");
@@ -886,8 +1006,22 @@ async fn tool_read_page(ctx: &mut Ctx<'_>, args: &Value) -> ToolOut {
         return ToolOut::refused("the url must be http(s)");
     }
     match ctx.read.get(url) {
-        Some(Page::Read { title, text }) => {
-            return ToolOut::known("read earlier in this investigation — shown again", json!({"url": url, "title": title, "text": text}));
+        Some(Page::Read { title, text, pages }) => {
+            return ToolOut::known(
+                "read earlier in this investigation — shown again",
+                json!({"url": url, "title": title, "text": text, "pages": pages_json(pages)}),
+            );
+        }
+        Some(Page::Refused { why, snippet }) => {
+            let mut out = match snippet {
+                Some((title, text)) => ToolOut::known(
+                    "the page refuses fetchers — what the search engine has of it, as shown earlier",
+                    json!({"url": url, "title": title, "summary": text, "from": "search_engine"}),
+                ),
+                None => ToolOut::failed(format!("could not read earlier — {why}; asking again will not change that")),
+            };
+            out.fruitless = true;
+            return out;
         }
         Some(Page::Failed(why)) => {
             let mut out = ToolOut::failed(format!("could not read earlier — {why}; asking again will not change that"));
@@ -898,11 +1032,14 @@ async fn tool_read_page(ctx: &mut Ctx<'_>, args: &Value) -> ToolOut {
     }
     let (final_url, html) = match website::fetch(url).await {
         Ok(x) => x,
-        Err(e) => {
-            ctx.read.insert(url.to_string(), Page::Failed(e.to_string()));
-            return ToolOut::failed(format!("could not read {url}: {e}"));
-        }
+        Err(e) => return refused_page(ctx, url, &e).await,
     };
+    // an address is not a new page: one that lands on a page this run already has is answered from memory
+    if final_url != url {
+        if let Some(out) = landed_before(&ctx.read, &final_url, url) {
+            return out;
+        }
+    }
     let facts = website::parse(&final_url, &html);
     let text = html_to_text(&html, 6000);
     let title = facts.title.clone().unwrap_or_else(|| host_of(&final_url));
@@ -933,9 +1070,10 @@ async fn tool_read_page(ctx: &mut Ctx<'_>, args: &Value) -> ToolOut {
         "emails": facts.emails, "phones": facts.phones,
         "socials": facts.socials.iter().map(|(p, h, _)| json!({"platform": p, "handle": h})).collect::<Vec<_>>(),
         "text": text,
+        "pages": pages_json(&facts.links),
         "note": "addresses and accounts found on the page are its claims; they are not filed as the subject's unless a profile of theirs lists this site",
     });
-    let note = format!(
+    let mut note = format!(
         "read {} — {} character(s), {} e-mail(s), {} phone(s), {} account(s)",
         final_url,
         text.chars().count(),
@@ -943,8 +1081,20 @@ async fn tool_read_page(ctx: &mut Ctx<'_>, args: &Value) -> ToolOut {
         facts.phones.len(),
         facts.socials.len()
     );
-    ctx.read.insert(url.to_string(), Page::Read { title, text });
+    if !facts.links.is_empty() {
+        note.push_str(&format!(", {} page(s) of this site linked", facts.links.len()));
+    }
+    // remembered under the address asked for and the one it landed on
+    ctx.read.insert(url.to_string(), Page::Read { title: title.clone(), text: text.clone(), pages: facts.links.clone() });
+    if final_url != url {
+        ctx.read.insert(final_url, Page::Read { title, text, pages: facts.links });
+    }
     ToolOut::ok(note, counts, data)
+}
+
+/// The other pages of a site, for the model: the address and the link's own words.
+fn pages_json(pages: &[(String, String)]) -> Vec<Value> {
+    pages.iter().map(|(u, t)| json!({"url": u, "text": t})).collect()
 }
 
 async fn tool_search_name(ctx: &mut Ctx<'_>, args: &Value) -> ToolOut {
@@ -1027,7 +1177,13 @@ async fn tool_sweep_handle(ctx: &mut Ctx<'_>, args: &Value) -> ToolOut {
     // once identity vouches for it, the full site list is worth the minutes
     let swept_before = tasks::already_swept(&ctx.state.store, &h);
     let deep_due = swept_before && light_pass(&h) && tasks::vouched(&h);
-    if swept_before && !deep_due {
+    // the model may ask for the full site list on a reason of its own — twice
+    // at most in one investigation, and never twice for one handle
+    let asked_full = swept_before && light_pass(&h) && args.get("full").and_then(Value::as_bool) == Some(true);
+    if asked_full && ctx.full_asks >= FULL_ASKS {
+        return ToolOut::refused(format!("{FULL_ASKS} full sweep(s) have been asked for already — act on what is on file"));
+    }
+    if swept_before && !deep_due && !asked_full {
         let g = match load(ctx.state, &ctx.rec.case_id) {
             Ok(g) => g,
             Err(e) => return ToolOut::failed(format!("could not read the case: {e}")),
@@ -1038,12 +1194,25 @@ async fn tool_sweep_handle(ctx: &mut Ctx<'_>, args: &Value) -> ToolOut {
             json!({"handle": h.label, "swept_before": true, "profiles": n}),
         );
     }
-    let (counts, swept, _skipped) = tasks::sweep_handles(ctx.state, ctx.cfg, ctx.rec, std::slice::from_ref(&h), deep_due).await;
+    let (counts, swept, full_list) = if asked_full {
+        ctx.full_asks += 1;
+        match hub::scan_and_ingest(
+            &ctx.state.http, ctx.cfg, &ctx.state.store, &ctx.rec.case_id, Some(&h), "username", &h.label, false, false, logger(ctx.rec),
+        )
+        .await
+        {
+            Ok((_summary, counts)) => (counts, 1usize, true),
+            Err(e) => return ToolOut::failed(format!("{handle}: full sweep failed ({e})")),
+        }
+    } else {
+        let (counts, swept, _skipped) = tasks::sweep_handles(ctx.state, ctx.cfg, ctx.rec, std::slice::from_ref(&h), deep_due).await;
+        (counts, swept, deep_due)
+    };
     let (found, filtered) = (counts.entities, counts.filtered);
     ToolOut::ok(
-        format!("swept {handle}{}: {found} profile(s)", if deep_due { " with the full site list" } else { "" }),
+        format!("swept {handle}{}: {found} profile(s)", if full_list { " with the full site list" } else { "" }),
         counts,
-        json!({"handle": h.label, "swept": swept, "profiles": found, "filtered": filtered, "full_list": deep_due}),
+        json!({"handle": h.label, "swept": swept, "profiles": found, "filtered": filtered, "full_list": full_list}),
     )
 }
 
@@ -1133,10 +1302,10 @@ async fn tool_pivot_sites(ctx: &mut Ctx<'_>) -> ToolOut {
 }
 
 /// Listed on a website, and by nobody vouched for as the subject's: an
-/// address or number a page publishes is a claim of that page. (Intake leaves
-/// no origin on what it records — that is not this.)
-fn from_website(e: &Entity) -> bool {
-    e.data.get("origin").and_then(Value::as_str) == Some("derived")
+/// address or number a page publishes is a claim of that page. One typed in at
+/// intake is the analyst's, whatever a later step stamped on it.
+fn from_website(g: &Graph, person_id: &str, e: &Entity) -> bool {
+    e.data.get("origin").and_then(Value::as_str) == Some("derived") && !identity::given_at_intake(g, person_id, &e.id)
 }
 
 /// An identifier of the subject's, by label, among those the case ties to them.
@@ -1161,9 +1330,13 @@ async fn tool_check_email(ctx: &mut Ctx<'_>, args: &Value) -> ToolOut {
     let Some(found) = subject_identifier(ctx, "email", &email) else {
         return ToolOut::refused("not an address on file for the subject — it cannot be checked");
     };
-    if from_website(&found) {
+    let g = match load(ctx.state, &ctx.rec.case_id) {
+        Ok(g) => g,
+        Err(e) => return ToolOut::failed(format!("could not read the case: {e}")),
+    };
+    if from_website(&g, &ctx.person.id, &found) {
         return ToolOut::refused(format!(
-            "{} was found on a website — not shown to be the subject's own; an analyst confirms it in intake to have it checked",
+            "{} was found on a website — not shown to be the subject's own; an analyst confirms it is the subject's to have it checked",
             found.label
         ));
     }
@@ -1196,9 +1369,13 @@ async fn tool_phone_facts(ctx: &mut Ctx<'_>, args: &Value) -> ToolOut {
     let Some(found) = subject_identifier(ctx, "phone", phone) else {
         return ToolOut::refused("not a phone number on file for the subject — it cannot be checked");
     };
-    if from_website(&found) {
+    let g = match load(ctx.state, &ctx.rec.case_id) {
+        Ok(g) => g,
+        Err(e) => return ToolOut::failed(format!("could not read the case: {e}")),
+    };
+    if from_website(&g, &ctx.person.id, &found) {
         return ToolOut::refused(format!(
-            "{} was found on a website — not shown to be the subject's own; an analyst confirms it in intake to have it checked",
+            "{} was found on a website — not shown to be the subject's own; an analyst confirms it is the subject's to have it checked",
             found.label
         ));
     }
@@ -1281,7 +1458,7 @@ fn state_view(store: &Store, ctx: &Ctx<'_>, g: &Graph) -> String {
             if tasks::vouched(h) {
                 format!("{n} profile(s) from a light pass — sweep_handle again for the full site list")
             } else {
-                format!("{n} profile(s) from a light pass")
+                format!("{n} profile(s) from a light pass — full: true on sweep_handle gives the full site list, when you have a reason")
             }
         } else {
             format!("{n} profile(s), full site list")
@@ -1302,8 +1479,8 @@ fn state_view(store: &Store, ctx: &Ctx<'_>, g: &Graph) -> String {
         lines.push(String::from("E-mail addresses on file for the subject:"));
         for e in emails.iter().take(6) {
             let regs = e.data.get("registrations").and_then(|r| r.as_array()).map(|a| a.len()).unwrap_or(0);
-            let state = if from_website(e) {
-                String::from("listed on a website — unconfirmed; it cannot be checked until an analyst confirms it in intake")
+            let state = if from_website(g, &p.id, e) {
+                String::from("listed on a website — unconfirmed; it cannot be checked until an analyst confirms it is the subject's")
             } else if e.data.get("scanned_at").is_some() {
                 format!("{}; checked: {regs} registration(s) on record", source_of(e))
             } else {
@@ -1320,8 +1497,8 @@ fn state_view(store: &Store, ctx: &Ctx<'_>, g: &Graph) -> String {
                 "{} — {}; {}",
                 ph.label,
                 str_of(ph, "Line type").unwrap_or("type unknown"),
-                if from_website(ph) {
-                    String::from("listed on a website — unconfirmed; it cannot be checked until an analyst confirms it in intake")
+                if from_website(g, &p.id, ph) {
+                    String::from("listed on a website — unconfirmed; it cannot be checked until an analyst confirms it is the subject's")
                 } else if ph.data.get("scanned_at").is_some() {
                     "checked".to_string()
                 } else {
@@ -1334,11 +1511,22 @@ fn state_view(store: &Store, ctx: &Ctx<'_>, g: &Graph) -> String {
         let sites: Vec<&Entity> = all.iter().filter(|e| e.etype.as_str() == "website").take(8).collect();
         if !sites.is_empty() {
             lines.push(String::from("Websites the subject's profiles list:"));
+            let bare = |h: &str| h.strip_prefix("www.").unwrap_or(h).to_ascii_lowercase();
             for s in sites {
+                let host = str_of(s, "host").unwrap_or(&s.label).to_string();
+                // what this run asked of the site, so a page is not asked for
+                // twice — and the pages of it those pages link to, so the model
+                // follows real links instead of guessing addresses
+                let (asked, linked) = asked_and_linked(&ctx.read, &bare(&host));
                 lines.push(format!(
-                    "  {} — {}",
-                    str_of(s, "host").unwrap_or(&s.label),
-                    str_of(s, "pivot_note").unwrap_or("not read yet")
+                    "  {host} — {}{}{}",
+                    str_of(s, "pivot_note").unwrap_or("not read for contact details yet"),
+                    if asked.is_empty() { String::new() } else { format!("; pages this run asked for: {}", asked.join(", ")) },
+                    if linked.is_empty() {
+                        String::new()
+                    } else {
+                        format!("; pages it links to, not yet read: {}", linked.join(", "))
+                    }
                 ));
             }
         }
@@ -1361,6 +1549,8 @@ fn state_view(store: &Store, ctx: &Ctx<'_>, g: &Graph) -> String {
         let tried = match ctx.read.get(link) {
             Some(Page::Read { .. }) => " — read",
             Some(Page::Failed(_)) => " — could not be read; it will not answer",
+            Some(Page::Refused { snippet: Some(_), .. }) => " — refuses fetchers; shown as the search engine's summary",
+            Some(Page::Refused { snippet: None, .. }) => " — refuses fetchers; nothing more to get",
             None => "",
         };
         lines.push(format!("  {} — {link}{tried}", cut(title, 90)));
@@ -1673,6 +1863,90 @@ mod tests {
         assert_eq!(blurb_of(notes), "**Likely primary handle:** `qalarc` (75/100). - the rest");
         assert_eq!(blurb_of("# Only a heading"), "");
         assert_eq!(blurb_of("## Findings\n\nOne search and one sweep."), "One search and one sweep.");
+    }
+
+    #[test]
+    fn a_refusal_is_told_from_a_missing_page() {
+        assert!(refused("au.linkedin.com HTTP 999") && refused("www.facebook.com HTTP 400") && refused("x.example HTTP 403"));
+        assert!(!refused("qalarc.com HTTP 404") && !refused("qalarc.com HTTP 410"), "gone is gone");
+        assert!(!refused("not a public address") && !refused("x.example unreachable: dns error"), "no answer from the host at all");
+        assert!(same_page("https://www.facebook.com/alexeitrbrown/", "http://facebook.com/alexeitrbrown"));
+        assert!(same_page("https://qalarc.com", "https://qalarc.com/"));
+        assert!(!same_page("https://au.linkedin.com/in/alexei-brown-9a052498", "https://au.linkedin.com/in/alexei-brown"));
+    }
+
+    #[test]
+    fn an_address_that_lands_on_a_page_already_read_is_not_fetched_again() {
+        let mut read: HashMap<String, Page> = HashMap::new();
+        read.insert(
+            "https://qalarc.com/".to_string(),
+            Page::Read { title: String::from("Home"), text: String::from("hello"), pages: Vec::new() },
+        );
+        read.insert("https://qalarc.com/team".to_string(), Page::Failed(String::from("qalarc.com HTTP 404")));
+        let again = landed_before(&read, "https://qalarc.com/", "https://qalarc.com/index.html").unwrap();
+        assert!(again.note.contains("lands on a page read earlier"), "{}", again.note);
+        assert_eq!(again.data["text"], "hello");
+        let gone = landed_before(&read, "https://qalarc.com/team", "https://qalarc.com/team/").unwrap();
+        assert!(gone.fruitless && gone.note.contains("could not be reached earlier"), "{}", gone.note);
+        assert!(landed_before(&read, "https://qalarc.com/new", "https://qalarc.com/new/").is_none(), "a page nobody asked for is fetched");
+    }
+
+    #[test]
+    fn the_view_lists_the_pages_a_read_page_links_to() {
+        let mut read: HashMap<String, Page> = HashMap::new();
+        read.insert(
+            "https://qalarc.com/".to_string(),
+            Page::Read {
+                title: String::from("Home"),
+                text: String::new(),
+                pages: vec![
+                    (String::from("https://qalarc.com/about"), String::from("About us")),
+                    (String::from("https://qalarc.com/legal"), String::new()),
+                    (String::from("https://qalarc.com/"), String::from("Home")),
+                ],
+            },
+        );
+        read.insert("https://qalarc.com/about".to_string(), Page::Failed(String::from("qalarc.com HTTP 404")));
+        read.insert(
+            "https://other.example/x".to_string(),
+            Page::Read { title: String::new(), text: String::new(), pages: vec![(String::from("https://qalarc.com/odd"), String::new())] },
+        );
+        let (asked, linked) = asked_and_linked(&read, "qalarc.com");
+        assert!(asked.iter().any(|a| a == "https://qalarc.com/"), "{asked:?}");
+        assert!(asked.iter().any(|a| a.contains("could not be reached")), "{asked:?}");
+        assert_eq!(
+            linked,
+            ["https://qalarc.com/legal"],
+            "the site's own pages, each once, not the page itself or one already asked for"
+        );
+    }
+
+    #[test]
+    fn an_address_typed_in_at_intake_is_not_a_websites_claim() {
+        let store = Store::open_memory().unwrap();
+        let case = store.create_case("intake", "", &[]).unwrap();
+        let person = store.add_entity(&case.id, NewEntity::new(nexus_core::EType::Person, "Alexei Brown")).unwrap().entity;
+        // one address each: the store keeps one entity and one edge per pair
+        let mail = |label: &str, origin: &str, source: Option<&str>| {
+            let m = store
+                .add_entity(&case.id, NewEntity::new(nexus_core::EType::Email, label).with_data(json!({"origin": origin})))
+                .unwrap()
+                .entity;
+            let mut edge = NewRelation::new(&case.id, &person.id, &m.id, "uses");
+            if let Some(s) = source {
+                edge = edge.with_source(s);
+            }
+            store.add_relation(edge).unwrap();
+            m
+        };
+        let listed = mail("listed@example.org", "derived", Some("website"));
+        let re_labelled = mail("typed@example.org", "derived", Some("intake"));
+        let given = mail("given@example.org", "provided", None);
+        let g = nexus_core::load_graph(&store, &case.id).unwrap();
+        assert!(from_website(&g, &person.id, &listed), "a website's find: not the subject's");
+        // re-labelled by a pivot after intake drew the edge: still the subject's
+        assert!(!from_website(&g, &person.id, &re_labelled));
+        assert!(!from_website(&g, &person.id, &given));
     }
 
     #[test]

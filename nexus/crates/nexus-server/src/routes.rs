@@ -310,6 +310,78 @@ async fn patch_entity(
     Ok(Json(json!({"entity": entity})))
 }
 
+/// The analyst says an identifier on file is the subject's own. A website may
+/// have listed the address, or a name search guessed the handle: until somebody
+/// vouches for it the exposure read leaves it alone, and the e-mail and phone
+/// tools refuse it. This is that word — the same one intake takes.
+async fn confirm_entity(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<String>,
+    Json(body): Json<Value>,
+) -> ApiResult<Json<Value>> {
+    let mut entity = require_entity(&state, &id)?;
+    if !matches!(entity.etype.as_str(), "username" | "alias" | "email" | "phone" | "image" | "domain") {
+        return Err(ApiError::Invalid(format!("a {} is not an identifier — nothing to confirm", entity.etype)));
+    }
+    let g = nexus_core::load_graph(&state.store, &entity.case_id)?;
+    let persons: Vec<nexus_core::Entity> =
+        g.nodes.iter().filter(|n| n.etype.as_str() == "person").cloned().collect();
+    let person = match jstr(&body, "person_id") {
+        Some(pid) => persons
+            .iter()
+            .find(|p| p.id == pid)
+            .cloned()
+            .ok_or_else(|| ApiError::NotFound(format!("person {pid} in this case")))?,
+        None => {
+            // whose is it: the one person joined to it; else the case's only one
+            let joined: Vec<&nexus_core::Entity> = persons
+                .iter()
+                .filter(|p| crate::connectors::identity::joined_by_use(&g, &p.id, &entity.id))
+                .collect();
+            match joined.as_slice() {
+                [only] => (*only).clone(),
+                [] if persons.len() == 1 => persons[0].clone(),
+                _ => {
+                    return Err(ApiError::Invalid(format!(
+                        "which person? pass person_id — {} on file, none clearly the owner of this {}",
+                        persons.len(),
+                        entity.etype
+                    )));
+                }
+            }
+        }
+    };
+    let was = entity.data.get("origin").and_then(Value::as_str).map(str::to_string);
+    // "provided" and "linked" already read as the subject's: nothing to take back
+    let already = matches!(was.as_deref(), Some("provided") | Some("linked"));
+    if !already {
+        let mut data = entity.data.clone();
+        data["origin"] = json!("provided");
+        entity = state.store.update_entity(
+            &entity.id,
+            EntityPatch { label: None, data: Some(data), pinned: None, confidence: None },
+        )?;
+    }
+    link_once(&state.store, &entity.case_id, &person.id, &entity.id, "uses", 0.9, "intake")
+        .map_err(ApiError::Internal)?;
+    let _ = state.store.add_timeline(
+        NewEvent::new(
+            &entity.case_id,
+            "confirm",
+            format!("confirmed: {} is the subject's ({})", entity.label, person.label),
+        )
+        .with_entity(&entity.id)
+        .with_detail(json!({"person": person.id, "was": was}))
+        .with_source("analyst"),
+    );
+    state.bus.emit("case_updated", &entity.case_id);
+    Ok(Json(json!({
+        "entity": entity,
+        "person": {"id": person.id, "label": person.label},
+        "already": already,
+    })))
+}
+
 async fn delete_entity(
     State(state): State<Arc<AppState>>,
     Path(id): Path<String>,
@@ -1019,12 +1091,27 @@ async fn apply_intake(state: &Arc<AppState>, case_id: &str, body: &Value) -> Res
 
     // identifiers — each linked to the person when there is one
     let mut add_id = |etype: EType, label: &str, mut data: Value| -> Result<(nexus_core::Entity, bool), String> {
-        if etype.as_str() == "username" && data.get("origin").is_none() {
+        // typed in here is the analyst's word that it is the subject's: that is
+        // what tells it from an address a website merely lists, and no later
+        // step may re-label it
+        if data.get("origin").is_none() && matches!(etype.as_str(), "username" | "alias" | "email" | "phone" | "image" | "domain") {
             data["origin"] = json!("provided");
         }
         let out = store
             .add_entity(case_id, NewEntity::new(etype, label).with_confidence(1.0).with_data(data))
             .map_err(|e| e.to_string())?;
+        let mut entity = out.entity.clone();
+        // already on file as a website's claim: giving it here confirms it
+        if out.deduplicated && entity.data.get("origin").and_then(Value::as_str) == Some("derived") {
+            if let Some(o) = entity.data.as_object_mut() {
+                o.insert("origin".into(), json!("provided"));
+            }
+            entity = store
+                .update_entity(&entity.id, nexus_core::EntityPatch {
+                    label: None, data: Some(entity.data.clone()), pinned: None, confidence: None,
+                })
+                .map_err(|e| e.to_string())?;
+        }
         if !out.deduplicated {
             let _ = store.render_doc(&out.entity.id);
         }
@@ -1032,8 +1119,8 @@ async fn apply_intake(state: &Arc<AppState>, case_id: &str, body: &Value) -> Res
             link_once(store, case_id, &p.id, &out.entity.id, "uses", 0.9, "intake")?;
         }
         let created = !out.deduplicated;
-        made.push(json!({"id": out.entity.id, "etype": out.entity.etype, "label": out.entity.label, "created": created}));
-        Ok((out.entity, created))
+        made.push(json!({"id": entity.id, "etype": entity.etype, "label": entity.label, "created": created}));
+        Ok((entity, created))
     };
     let mut first_handle: Option<nexus_core::Entity> = None;
     for u in &usernames {
@@ -1884,6 +1971,7 @@ pub fn router(state: Arc<AppState>) -> Router {
         )
         .route("/entities/:id/merge", post(merge_entity))
         .route("/entities/:id/merge/preview", post(merge_preview))
+        .route("/entities/:id/confirm", post(confirm_entity))
         .route("/entities/:id/evidence", get(entity_evidence))
         .route("/entities/:id/doc", get(get_doc).patch(set_doc))
         .route("/entities/:id/doc/render", post(render_doc))

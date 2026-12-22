@@ -238,6 +238,33 @@ const server = http.createServer(async (req, res) => {
   if (p === '/api/archon/status') return json(res, 200, { up: false, sandboxes: [] });
   if (p === '/api/privacy.md') { res.writeHead(200, { 'content-type': 'text/markdown' }); res.end('# Privacy\n\nAuthorized use only.\n'); return; }
 
+  // exposure assessment: one address on file that only a website vouched for
+  if (p === `/api/cases/${CASE_ID}/exposure` && req.method === 'GET') {
+    const cls = (id, name, outcome, needs = null) => ({
+      id, name, question: name, weight: 0.1, outcome, score: outcome === 'exposed' ? 20 : null,
+      summary: outcome === 'not_checked' ? 'not examined' : 'checked', needs,
+    });
+    const said = (globalThis.__confirmed ??= new Set());
+    return json(res, 200, {
+      person: { id: 'e-person', name: 'Alex Brown' }, generated_at: new Date().toISOString(),
+      score: 20, label: 'low', examined: 1,
+      classes: [
+        cls('footprint', 'Account footprint', 'exposed'),
+        cls('registrations', 'E-mail registrations', 'not_checked', 'only unconfirmed e-mail addresses are on file — confirm one to have it checked'),
+      ],
+      findings: [], chain: [], gaps: [],
+      unconfirmed: said.has('e-email2') ? [] : [{ id: 'e-email2', label: 'alex.brown@example.org', etype: 'email' }],
+      note: 'stub',
+    });
+  }
+  const cm = p.match(/^\/api\/entities\/([^/]+)\/confirm$/);
+  if (cm && req.method === 'POST') {
+    (globalThis.__confirmed ??= new Set()).add(cm[1]);
+    return json(res, 200, {
+      entity: { id: cm[1], data: { origin: 'provided' } }, person: { id: 'e-person', label: 'Alex Brown' }, already: false,
+    });
+  }
+
   // breaches by entity
   const bm = p.match(/^\/api\/entities\/([^/]+)\/breaches$/);
   if (bm) return json(res, 200, bm[1] === 'e-email2' ? BREACH_HINT : BREACHES);

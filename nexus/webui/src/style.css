@@ -1873,6 +1873,7 @@ a.expo-step:hover, .expo-link:hover { border-color: var(--accent-dim); color: va
 .expo-classes { display: flex; flex-direction: column; gap: 6px; }
 .expo-class { display: grid; grid-template-columns: 190px 1fr 92px; gap: 12px; align-items: center; font-size: 11px; }
 .expo-class-mid { display: flex; flex-direction: column; gap: 3px; }
+.expo-confirm { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 2px; }
 .expo-bar { height: 5px; border-radius: 3px; background: rgba(255, 255, 255, 0.06); overflow: hidden; }
 .expo-bar > i { display: block; height: 100%; background: var(--out, var(--muted)); }
 .expo-class-state { text-align: right; color: var(--out, var(--muted)); font-family: var(--mono); }
