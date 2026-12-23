@@ -92,7 +92,11 @@ best-effort, and how to configure each.
   subject"; the osint hub's **Open in NEXUS** posts it too): one form for
   everything known about a person — name, aliases, usernames, emails, phones,
   domains, photo URLs, location, notes, plus a finished hub scan (`hub_job` /
-  `hub_snapshot`). Identifiers link to the person (`uses` 0.9); `run:true`
+  `hub_snapshot`). Identifiers link to the person (`uses` 0.9). A profile's
+  address pasted among the usernames (`https://au.linkedin.com/in/…`, any
+  platform the name search knows) is filed as the handle and as its profile,
+  so the investigation reads it — the shortest route when the profile is the
+  starting point. `run:true`
   queues an investigation — `driver` picks which (2026-12-21): `auto` (the
   default) LLM-led where a model key is configured, else the ordered pathway;
   `agent` LLM-led; `pipeline` ordered. `agent: {max_turns?, max_actions?,
@@ -109,8 +113,8 @@ best-effort, and how to configure each.
   avatar, bio, links, website, employer, published e-mail) ⑥ **pivots from the
   subject's own websites** — the sites their vouched profiles list are read for
   e-mails, phones and the accounts the owner claims (rel="me", h-card,
-  schema.org sameAs); new handles are swept once more ⑦ identity scoring and
-  pivots. A handle nobody vouched for gets a fast first pass (sherlock only);
+  schema.org sameAs); new handles are swept once more ⑦ identity scoring, the
+  photos on file searched (so the photo exposure class is examined) and pivots. A handle nobody vouched for gets a fast first pass (sherlock only);
   supplied, linked or name-confirmed handles get the full site list.
 - **`link_names`** on a `username` — handle-first: sweep the handle, read its
   profiles, pull or confirm the name behind it, then investigate that person.
@@ -137,7 +141,21 @@ best-effort, and how to configure each.
   the model asks for it with a reason (`full: true`; at most twice a run). A
   page that refuses fetchers — LinkedIn and Facebook answer only real
   browsers, whatever the request calls itself — is answered with what the
-  search engine holds of that page: a title and a short summary, labelled. A
+  search engine holds of that page: a title and a short summary, labelled.
+  With the **browser reader** on (`NEXUS_BROWSER=auto`, or the `browser` field
+  in Settings; off by default), those two are read by a Chrome started on the
+  server instead: logged out, a fresh profile per read, in a window on Xvfb
+  where the network turns a headless browser away, landed on the network's
+  front page first. Inside the page every request to another host is refused;
+  a sign-in wall or a security check ends the read and the answer says so.
+  The same reader enriches LinkedIn and Facebook profiles — the name,
+  headline, location and about that a profile states in its own metadata,
+  and the address of its picture, which is filed as the subject's photo once
+  identity has vouched for the profile. The run then searches the subject's
+  unsearched photos itself (at most twice), so the photo exposure class is
+  examined. Reads are paced — one at a time, four seconds apart, at most six
+  of one network in ten minutes, six per run — and a page held back for pace
+  is "not read yet", not refused. A
   page that reads comes back with the other pages of its site it links to, so
   the model follows real links instead of guessing addresses. Every turn
   is on the timeline (`agent_step`) and in the console with its reason; the
@@ -173,7 +191,13 @@ best-effort, and how to configure each.
   name to the most private fact (name → account → website → e-mail / phone).
   Score 0–100 = weighted mean over the examined classes (linkability .25, breach
   .15, stealer logs / registrations / code / footprint / disclosure .10 each,
-  website / photo .05). People-search is listed but never counted, and so
+  website / photo .05). The photo class reads the hub's page check, not the
+  search's count: a reverse-image search lists pages with the photo *or ones
+  like it*, and only a page whose own markup names the photo's address counts
+  as carrying it (8 points each); the rest are reported as look-alikes the
+  search ties to the face, worth 5 in all and never as the photo appearing
+  there — a copy kept under another address is not seen by that check, and the
+  finding says so. People-search is listed but never counted, and so
   are web mentions (weight 0): since 2026-12-21 those are read off search
   evidence — a result Jev grades as being about the subject (≥0.8) counts as
   exposed, an ungraded name mention as unconfirmed, and with no Jev key a

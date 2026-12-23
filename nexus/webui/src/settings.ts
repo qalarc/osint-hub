@@ -21,12 +21,13 @@ const FIELDS: Array<{ key: keyof NexusSettings; label: string; ph: string; secre
   { key: 'laya_url', label: 'laya_url', ph: 'host:port  (empty = heuristic)' },
   { key: 'jev_url', label: 'jev_url', ph: 'typesafe systemone endpoint (see server JEV_URL)' },
   { key: 'jev_api_key', label: 'jev_api_key', ph: 'typesafe API key (optional)', secret: true },
+  { key: 'browser', label: 'browser', ph: 'auto | /path/to/chrome  (empty = off)' },
 ];
 
 const DEFAULTS: NexusSettings = {
   hub_url: '', hub_token: '', flowsint_url: '',
   openplanter_bin: '', archon_url: '', laya_url: '',
-  jev_url: '', jev_api_key: '',
+  jev_url: '', jev_api_key: '', browser: '',
 };
 
 export function loadSettings(): NexusSettings {

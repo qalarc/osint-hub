@@ -65,6 +65,9 @@ fn apply_overlay_fields(cfg: &mut ConnectorCfg, overlay: &serde_json::Value) {
     if let Some(v) = o("jev_api_key") {
         cfg.jev_api_key = v;
     }
+    if let Some(v) = o("browser") {
+        cfg.browser = v;
+    }
 }
 
 fn ensure_parent_dir(p: &std::path::Path) {

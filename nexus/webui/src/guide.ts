@@ -85,10 +85,13 @@ offered. Degradation is graceful by design.
 | laya | local fine-tuned decision model for lead triage | laya_url (empty = heuristic) |
 | jev | TypeSafe calibrated decision engine (remote) | jev_url + jev_api_key |
 | llm | the model key: enables LLM-led investigations and a real web search (stories also run on a local model) | glm_api_key on the server (GLM_API_KEY) |
+| browser | the browser reader: reads the pages that answer only a real browser (LinkedIn, Facebook) as a logged-out visitor, and the profile picture's address off them | the browser field: auto for a Chrome or Chromium on the server, or its path (empty = off) |
 
 Set FLOWSINT_URL (or the matching Settings field) to a running flowsint
 instance to enable its enrichers; openplanter needs the agent binary
-discoverable on PATH unless you set the path explicitly in Settings.
+discoverable on PATH unless you set the path explicitly in Settings. The
+browser reader is off until the \`browser\` field says otherwise: those networks
+then see the server's own address as the visitor.
 
 ## Two ways to investigate
 
@@ -114,8 +117,9 @@ and, with "run the investigation now" ticked, queues an investigation. The
   alone until an analyst confirms it — the ✓ beside it in the Exposure tab or
   on its inspector. A page that refuses to be read (LinkedIn and Facebook
   answer only real browsers) comes back as what the search engine holds of it:
-  a title and a short summary. On a person's inspector this is
-  "✦ investigate (LLM)".
+  a title and a short summary — unless the **browser reader** is on, when
+  those two are read as a visitor sees them (below). On a person's inspector
+  this is "✦ investigate (LLM)".
 
 **Automatic**, the default, is LLM-led where a model key is configured and
 ordered steps where none is. The public sandbox has none, so it always runs
@@ -128,6 +132,26 @@ is shown to it as data, never followed as instructions; and identity scoring —
 which account is really the subject's — stays with the deterministic scorer.
 Nothing the model writes becomes a fact unless a tool put it there.
 
+**The browser reader** is for the pages that answer only a real browser, and
+is off until the \`browser\` field in Settings says otherwise. A Chrome is
+started for each read — logged out, a fresh profile, in a window on a virtual
+display where the network turns a headless one away — lands on the network's
+front page as a visitor does, then opens the page and reads what a visitor
+sees. It signs in to nothing and gets past nothing: a sign-in wall or a
+security check ends the read, and the answer says that is what happened. Only
+LinkedIn and Facebook are ever pointed a browser at, and inside a page every
+request to any other host is refused, so the page's own trackers send nothing
+anywhere. Reads are spaced and few — one at a time, four seconds apart, at
+most six of one network in ten minutes, six in an LLM-led run — because a
+burst of fresh visits is what makes a network turn visitors away. What a
+profile states in its own metadata (name, headline, location, about) is read
+off it, and the address of its picture becomes the subject's photo once the
+profile is shown to be theirs — which is what lets the run examine the photo
+exposure class, by a reverse-image search it makes itself. That search lists
+pages with the photo *or ones like it*: a page counts as carrying the photo
+only when its own markup names the photo's address, and the rest are shown as
+look-alikes — never as the photo appearing there.
+
 **What leaves the machine.** An LLM-led investigation sends to the model
 provider (Z.AI by default): the subject's name and identifiers, a digest of
 what has been found, the model's own search queries, and excerpts of the
@@ -135,7 +159,10 @@ pages it chooses to read. Web searches go through the same provider; with a
 model key the ordered steps' name search does too. Where a Jev key is set,
 each search result's title and summary are sent to it for one yes/no — is
 this about the subject? — with a line of context already on file (a location,
-sites, confirmed accounts).
+sites, confirmed accounts). With the browser reader on, LinkedIn and Facebook
+are asked from the server's own address, by an ordinary Chrome arriving
+logged out; the address of a profile's picture goes to the reverse-image
+search, as any photo on file does.
 
 ## Calibrated decisions (jev → laya → heuristic)
 
@@ -177,7 +204,9 @@ silently rewritten.
   file, findings with a fix, and every exposure class marked examined, clear
   or not examined — never clean unless something looked. Where a class waits
   on an address only a website vouched for, the addresses on file are listed
-  with a ✓: confirm one as the subject's own to have it examined. "⇩ report"
+  with a ✓: confirm one as the subject's own to have it examined. The photo
+  class says which listed pages carry the photo and which are only look-alikes.
+  "⇩ report"
   downloads the assessment as Markdown.
 
 ## Desktop & hosting
@@ -216,6 +245,7 @@ this browser only.
 | laya_url | local laya decision server; empty = heuristic only |
 | jev_url | TypeSafe decision engine endpoint |
 | jev_api_key | TypeSafe API key — enables calibrated jev decisions |
+| browser | the browser reader: auto = a Chrome or Chromium on the server, else its path; empty = off. Reads LinkedIn and Facebook as a logged-out visitor (NEXUS_BROWSER on the server; its mode, pacing and profile are server-side settings) |
 | nexus_api_base | browser-only: where this UI finds the API (empty = same-origin) |
 | nexus_token | browser-only: bearer token for NEXUS_TOKEN-gated servers |
 

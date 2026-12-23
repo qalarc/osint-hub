@@ -629,7 +629,10 @@ pub fn profile_from_url(url: &str) -> Option<(String, String)> {
         "substack.com" if first.starts_with('@') => ("substack.com", at(first)),
         "reddit.com" | "old.reddit.com" if first == "user" => ("reddit.com", pick(1)?),
         "hub.docker.com" if first == "u" => ("docker.com", pick(1)?),
-        "linkedin.com" | "www.linkedin.com" if matches!(first, "in" | "mpt") => ("linkedin.com", pick(1)?),
+        // LinkedIn moves a profile to the viewer's country subdomain
+        // (au.linkedin.com/in/…): the same profile, wherever it is shown
+        "linkedin.com" if matches!(first, "in" | "mpt") => ("linkedin.com", pick(1)?),
+        _ if host.ends_with(".linkedin.com") && matches!(first, "in" | "mpt") => ("linkedin.com", pick(1)?),
         "facebook.com" if first != "profile.php" && !first.contains('.') && first.len() >= 3 => {
             ("facebook.com", first)
         }
@@ -666,6 +669,8 @@ mod tests {
             ("https://hub.docker.com/u/torvalds/", "docker.com", "torvalds"),
             ("https://www.youtube.com/@jfaros/about", "youtube.com", "jfaros"),
             ("https://www.linkedin.com/in/alexei-brown-1234", "linkedin.com", "alexei-brown-1234"),
+            ("https://au.linkedin.com/in/rowan-vale", "linkedin.com", "rowan-vale"),
+            ("https://uk.linkedin.com/in/janedoe/", "linkedin.com", "janedoe"),
             ("https://news.ycombinator.com/user?id=dang", "news.ycombinator.com", "dang"),
             ("https://t.me/durov", "t.me", "durov"),
         ];
@@ -686,6 +691,9 @@ mod tests {
             "https://www.youtube.com/watch?v=abc",
             "https://blog.example.com/post/hello-world",
             "https://github.com/a", // 1-char handle: too noisy
+            "https://au.linkedin.com/in/", // no handle
+            "https://au.linkedin.com/company/qalarc/", // a company page, not a profile
+            "https://au.linkedin.com/feed/",
         ] {
             assert!(profile_from_url(url).is_none(), "{url}");
         }

@@ -678,6 +678,13 @@ impl Assessor<'_> {
         (row(Outcome::Exposed, Some(score), format!("{} site(s) tied to this person", sites.len())), findings)
     }
 
+    /// Where the photo appears — as far as a reverse-image search and a page
+    /// check can say. A search lists pages with this image *or ones like it*;
+    /// a page carries the photo only when its own markup names the photo's
+    /// address (the hub's page check). Everything else it lists is a look-alike
+    /// or a page that would not be read: reported as what the search ties to
+    /// the face, never as the photo appearing there. A record from before the
+    /// check existed (no `page_check` on its rows) is read the same way.
     fn image(&self, c: &Class) -> (ClassRow, Vec<Finding>) {
         let images = self.used("image");
         if images.is_empty() {
@@ -687,32 +694,74 @@ impl Assessor<'_> {
         if scanned.is_empty() {
             return (unchecked("the photo has not been searched"), Vec::new());
         }
-        let mut findings = Vec::new();
-        let mut pages = 0usize;
+        let (mut carry, mut alike, mut carry_evs, mut alike_evs) = (Vec::<String>::new(), Vec::<String>::new(), Vec::new(), Vec::new());
+        let mut unread = 0usize;
         for i in &scanned {
-            let n = i.data.get("pages").and_then(Value::as_u64).unwrap_or(0) as usize;
-            if n == 0 {
-                continue;
+            let mut seen: Vec<String> = Vec::new();
+            // newest row first, so a rescanned page is counted by its latest check
+            for e in evidence(self.store, &i.id).into_iter().rev().filter(|e| e.kind == "tool_result") {
+                let Some(url) = e.url.clone() else { continue };
+                if seen.contains(&url) {
+                    continue;
+                }
+                seen.push(url.clone());
+                match e.raw.get("page_check").and_then(Value::as_str) {
+                    Some("confirmed") => {
+                        carry.push(crate::connectors::hub::host_of(&url));
+                        carry_evs.push(e);
+                    }
+                    Some("blocked" | "error") => {
+                        unread += 1;
+                        alike_evs.push(e);
+                    }
+                    _ => {
+                        alike.push(crate::connectors::hub::host_of(&url));
+                        alike_evs.push(e);
+                    }
+                }
             }
-            pages += n;
-            let evs = evidence(self.store, &i.id);
-            let hosts: Vec<String> = unique(evs.iter().filter_map(|e| e.url.as_deref().map(crate::connectors::hub::host_of)));
+        }
+        let listed = carry.len() + alike.len() + unread;
+        let mut findings = Vec::new();
+        if !carry.is_empty() {
             findings.push(finding(
                 c,
-                if n >= 8 { Severity::Medium } else { Severity::Low },
-                format!("{n} page(s) carry this photo"),
-                format!("{}.", list(&hosts, 12)),
+                if carry.len() >= 8 { Severity::Medium } else { Severity::Low },
+                format!("{} page(s) carry this photo", carry.len()),
+                format!("{}.", list(&unique(carry.iter().cloned()), 12)),
                 "Old avatars and press photos keep resurfacing. Ask the sites that matter to take them down.",
-                links(&evs, 8),
+                links(&carry_evs, 8),
                 0.6,
             ));
         }
+        if !alike.is_empty() || unread > 0 {
+            findings.push(finding(
+                c,
+                Severity::Low,
+                format!("a reverse-image search ties this photo to {} other page(s)", alike.len() + unread),
+                format!(
+                    "None of the pages read names the photo's own address — look-alikes, as far as the check can tell: {}. A copy kept under another address would not be seen by it{}.",
+                    list(&unique(alike.iter().cloned()), 8),
+                    if unread > 0 { format!("; {unread} page(s) could not be read to check") } else { String::new() }
+                ),
+                "Open the pages that could be this person. A face comparison is not part of this check.",
+                links(&alike_evs, 8),
+                0.3,
+            ));
+        }
+        // a page that carries the photo weighs; that a search ties the face to others is worth a little
+        let mut score = cap(carry.len(), 8);
+        if listed > carry.len() {
+            score = score.saturating_add(5);
+        }
+        let not_read = if unread > 0 { format!(" ({unread} could not be read)") } else { String::new() };
+        let summary = match (carry.len(), alike.len()) {
+            (0, 0) if unread == 0 => String::from("searched: no page listed"),
+            (0, a) => format!("{a} page(s) listed with images like it — none names the photo's own address{not_read}"),
+            (n, _) => format!("{n} page(s) carry this photo ({listed} listed){not_read}"),
+        };
         (
-            if pages == 0 {
-                row(Outcome::Clear, Some(0), "no page carries these photos")
-            } else {
-                row(Outcome::Exposed, Some(cap(pages, 8)), format!("{pages} page(s) carry these photos"))
-            },
+            if listed == 0 { row(Outcome::Clear, Some(0), summary) } else { row(Outcome::Exposed, Some(score), summary) },
             findings,
         )
     }
@@ -1232,9 +1281,14 @@ mod tests {
         rel(&store, &case, &p, &phone, "uses");
         rel(&store, &case, &site, &mail, "mentions");
         rel(&store, &case, &site, &phone, "mentions");
-        let img = ent(&store, &case, EType::Image, "https://qalarc.ai/me.jpg", json!({"url": "https://qalarc.ai/me.jpg", "scanned_at": "2026-12-20T00:00:00Z", "pages": 3}));
+        let img = ent(&store, &case, EType::Image, "https://qalarc.ai/me.jpg", json!({"url": "https://qalarc.ai/me.jpg", "scanned_at": "2026-12-20T00:00:00Z", "pages": 3, "listed": 3}));
         rel(&store, &case, &p, &img, "uses");
-        ev(&store, &case, &img, "yandex: a page", json!({"url": "https://news.example.com/a"}));
+        for host in ["news.example.com", "blog.example.net", "forum.example.org"] {
+            let url = format!("https://{host}/a-post");
+            store
+                .add_evidence(NewEvidence::new(&case, &img.id, "tool_result").with_title("revimg: yandex").with_url(&url).with_raw(json!({"page_check": "confirmed", "photo_on_page": true})))
+                .unwrap();
+        }
 
         let r = assess(&store, &case, &p.id).unwrap();
         for (id, outcome, score) in [
@@ -1265,6 +1319,55 @@ mod tests {
         assert!(md.starts_with("# Exposure assessment — Alexei Brown"), "{md}");
         assert!(md.contains("### [CRITICAL] From the name alone, the chain reaches a phone number"));
         assert!(md.contains("Alexei Brown → qalarc on github.com → qalarc.ai → alexei@qalarc.ai → +61425228338"));
+    }
+
+    /// A reverse-image search lists pages with this image or ones like it. Only
+    /// a page whose own markup names the photo's address carries it; the rest
+    /// are reported as what the search ties the face to — never as the photo
+    /// appearing there (2026-12-23: 15 look-alikes read as "15 pages carry this
+    /// photo", 100/100).
+    #[test]
+    fn look_alikes_are_not_pages_that_carry_the_photo() {
+        let (store, case) = setup();
+        let p = ent(&store, &case, EType::Person, "Rowan Vale", json!({}));
+        let img = ent(
+            &store,
+            &case,
+            EType::Image,
+            "https://media.licdn.com/dms/image/v2/ABC/photo",
+            json!({"url": "https://media.licdn.com/dms/image/v2/ABC/photo", "scanned_at": "2026-12-23T00:00:00Z"}),
+        );
+        rel(&store, &case, &p, &img, "uses");
+        let row = |url: &str, check: Option<&str>| {
+            let mut e = NewEvidence::new(&case, &img.id, "tool_result").with_title("revimg: yandex").with_url(url);
+            if let Some(c) = check {
+                e = e.with_raw(json!({"page_check": c, "photo_on_page": c == "confirmed"}));
+            }
+            store.add_evidence(e).unwrap();
+        };
+        for i in 0..9 {
+            row(&format!("https://lookalike{i}.example/a"), Some("up"));
+        }
+        row("https://walled.example/in/someone", Some("blocked"));
+        // from before the check existed: listed, not known to carry
+        row("https://old.example/page", None);
+
+        let r = assess(&store, &case, &p.id).unwrap();
+        let image = class(&r, "image");
+        assert_eq!((image["outcome"].as_str(), image["score"].as_u64()), (Some("exposed"), Some(5)), "{image}");
+        assert_eq!(image["summary"], "10 page(s) listed with images like it — none names the photo's own address (1 could not be read)");
+        let titles = |r: &Value| -> Vec<String> { r["findings"].as_array().unwrap().iter().map(|f| f["title"].as_str().unwrap().to_string()).collect() };
+        assert_eq!(titles(&r).iter().filter(|t| t.starts_with("a reverse-image search ties this photo to")).count(), 1, "{:?}", titles(&r));
+        assert!(!titles(&r).iter().any(|t| t.contains("carry this photo")), "{:?}", titles(&r));
+        assert!(!markdown(&r).contains("carry this photo"));
+
+        // one page does carry it
+        row("https://press.example.org/rowan", Some("confirmed"));
+        let r = assess(&store, &case, &p.id).unwrap();
+        let image = class(&r, "image");
+        assert_eq!((image["outcome"].as_str(), image["score"].as_u64()), (Some("exposed"), Some(13)), "{image}");
+        assert_eq!(image["summary"], "1 page(s) carry this photo (12 listed) (1 could not be read)");
+        assert!(titles(&r).iter().any(|t| t == "1 page(s) carry this photo"), "{:?}", titles(&r));
     }
 
     #[test]

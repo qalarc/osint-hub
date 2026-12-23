@@ -49,9 +49,15 @@ Authorized-use OSINT only. Ethics framing mirrors flowsint ETHICS.md.
 | `NEXUS_AGENT_EFFORT` | `medium` | its reasoning effort — driving needs less than writing |
 | `ZAI_WEBSEARCH_URL` | `https://api.z.ai/api/mcp/web_search_prime/mcp` | web search — Z.AI's search MCP, on the same key as the model |
 | `HIBP_API_KEY` | (none) | Have I Been Pwned; without it breach exposure is "not examined", never "clear" |
+| `NEXUS_BROWSER` | (none) | the browser reader (§5 `browser.rs`): `auto` = a Chrome or Chromium found on this machine, else its path; unset = off. Reads pages that answer only a real browser (LinkedIn, Facebook) as a logged-out visitor. Also set at runtime (`browser` in the overlay). Health `browser`. Off by default — with it on, those networks see this server's own address as the visitor |
+| `NEXUS_BROWSER_NETWORKS` | (none) | further networks the browser may be pointed at, by registrable suffix, comma-separated — LinkedIn and Facebook are always on the list |
+| `NEXUS_BROWSER_MODE` | `auto` | `window` (Chrome in a window on Xvfb), `headless`, or `auto`: a window where Xvfb is installed, headless otherwise |
+| `NEXUS_BROWSER_PROFILE` | a fresh profile per read | a directory to keep one guest profile between reads (a returning visitor); wiped whenever a network turns it away |
+| `NEXUS_BROWSER_GAP_MS` | `4000` | never two browser reads closer together than this |
+| `NEXUS_BROWSER_ALLOW_LOOPBACK` | (unset) | `1` also lets the browser be pointed at `127.0.0.1` — the test suite's stub pages only |
 
-Health `{connector: up|down|unset}` for hub, flowsint, openplanter, archon, laya, jev, llm
-(`llm` is `up` when a model key is present, `unset` otherwise).
+Health `{connector: up|down|unset}` for hub, flowsint, openplanter, archon, laya, jev, llm, browser
+(`llm` is `up` when a model key is present, `unset` otherwise; `browser` is `up` when the reader is on and a browser was found, `down` when it is on with none, `unset` when off).
 Triage engine chain (configurable order): `jev` (remote calibrated) → `laya`
 (local fine-tuned) → `heuristic` (always available). First *configured and
 healthy* engine wins; response reports which engine ran.
@@ -187,7 +193,7 @@ specified. Long ops → tasks. Global SSE bus at `GET /api/events` emits JSON
 lines: `{"type":"case_updated|task_update|entity_added","case_id":...,...}`.
 
 ### Cases / graph
-- `GET  /api/health` → `{"ok":true,"version":"0.1.0","connectors":{"hub":"up","flowsint":"unset","openplanter":"down","archon":"up","laya":"unset"}}`
+- `GET  /api/health` → `{"ok":true,"version":"0.1.0","connectors":{"hub":"up","flowsint":"unset","openplanter":"down","archon":"up","laya":"unset","browser":"unset"}}`
 - `GET  /api/cases` → `{"cases":[Case...]}`
 - `POST /api/cases` `{name, notes?, tags?}` → 201 `{"case":Case}`
 - `GET  /api/cases/{id}` → `{"case":Case,"stats":{"entities":N,"relations":N,"evidence":N,"tasks":N}}`
@@ -204,6 +210,11 @@ lines: `{"type":"case_updated|task_update|entity_added","case_id":...,...}`.
   driver?, agent?}` → 201 `{person:{id,label}|null, entities:[{id,etype,label,created}],
   task_id|null, note}`. Every identifier is recorded and linked to the person
   (`uses`, 0.9 — the analyst vouched for it) and stamped `origin: "provided"`;
+  a profile's address given among the `usernames` (`https://au.linkedin.com/in/…`)
+  is filed as the handle and as its `social_profile` (`source: "intake"`, the
+  address kept, handle → profile `has_profile` 0.9) for the investigation to
+  read — by the browser reader where only a browser is let in; any other
+  address there is left alone;
   re-submitting an address a website had listed confirms it; `hub_job` pulls a finished hub
   scan by id, `hub_snapshot` ingests one in hand (the hub UI, the lite engine).
   `run:true` queues an investigation on the person, or `link_names` on the
@@ -275,8 +286,9 @@ for everything but health instead.
     phone → the hub) ② name search (GitHub users, Bluesky, Mastodon, Stack
     Overflow, Codeberg, web results) ③ handle candidates derived from the
     name ④ sweep of every handle through the hub ⑤ profile enrichment
-    ⑥ pivots from the websites the subject's profiles list ⑦ identity scoring
-    and pivots.
+    ⑥ pivots from the websites the subject's profiles list ⑦ identity scoring,
+    the photos on file searched (so the photo exposure class is examined) and
+    pivots.
   - `agent_investigate` — on a `person`, the LLM-led investigation (§5,
     agent.rs). Needs a model key (`GLM_API_KEY`); without one the task errors
     at once, saying the ordered one runs without it. Params
@@ -358,7 +370,12 @@ pub async fn serve(cfg: Config) -> anyhow::Result<()>; // bind 127.0.0.1:NEXUS_P
   handle only (0.1); email → `data.registrations` + profiles; phone →
   facts in `data` + search pivots as evidence. Every e-mail, phone and
   image scan stamps its subject `scanned_at` (+ `scan_job`); a username sweep
-  stamps `swept_fast: true` after a light pass (a full one clears it). A hub
+  stamps `swept_fast: true` after a light pass (a full one clears it). An image
+  scan files one evidence row per listed page, each carrying the hub's page
+  check (`page_check`, `page_title`, `photo_on_page`: true only when the
+  page's own markup names the photo's address — a reverse-image search lists
+  look-alikes too, and those are not pages carrying the photo), and writes
+  `pages` (carrying), `listed` and `unread` on the image. A hub
   without `hits` is
   merged here from `results` with a static soft-404 seed.
 - **enrich.rs** — reads a profile page through the platform's own API
@@ -438,6 +455,45 @@ pub async fn serve(cfg: Config) -> anyhow::Result<()>; // bind 127.0.0.1:NEXUS_P
   `glm-5.3*` model names), then a local Ollama fallback
   (`http://127.0.0.1:11434/api/chat`, its `format` = the schema) unless
   `GLM_ALLOW_LOCAL=0`. `story()` is built on it.
+- **browser.rs** — the browser reader, for pages that answer only a real
+  browser (LinkedIn answers the fetcher HTTP 999 and its sign-up wall). Chrome
+  is started per read — logged out, a fresh profile in a 0700 working
+  directory that is gone when the read is, windowed on a per-read Xvfb
+  (`-displayfd`) for a network that turns a headless browser away — and
+  spoken to over the DevTools protocol on `--remote-debugging-pipe` (fd 3
+  reads, fd 4 writes, NUL-terminated JSON): own code, no browser-automation
+  library, the sandbox on, nothing that changes how the browser presents
+  itself. It lands on the network's front page first (a visitor's session),
+  then opens the page, waits for the load and 900 ms, and reads
+  `location.href`, `title`, the HTML and the rendered `innerText` (≤200k).
+  A frame whose strings hold a lone UTF-16 surrogate (LinkedIn's telemetry,
+  carrying page text, does it every so often) is read with that escape
+  replaced rather than refused — a refused frame in mid-read read as a page
+  that never answered.
+  `Fetch.requestPaused` continues only requests to the network's own hosts
+  (`linkedin.com` + `licdn.com`; `facebook.com` + `fbcdn.net`, `fbsbx.com`,
+  `fb.com`) and fails every other one (`BlockedByClient`) — a page's trackers
+  and challenge scripts send nothing anywhere; `data:`/`about:`/`blob:` pass,
+  a bare address never does (the suite's `127.0.0.1` stub only under
+  `NEXUS_BROWSER_ALLOW_LOOPBACK=1`). `wall()` reads what the network did —
+  off the network: "sends a visitor elsewhere"; `/checkpoint` or a check's
+  title: "puts a security check"; a sign-in path or title: "shows a visitor
+  its sign-in wall"; another host and path: "puts a challenge"; 401, 403,
+  429, 999: "answers HTTP …" — each a `BrowserError::Refused`, and the read
+  stops there: it signs in to nothing and gets past nothing. `facts()` reads
+  what a profile states in its own metadata: LinkedIn's `og:title` "Name -
+  Headline | LinkedIn" and `og:description` "About · Experience: … ·
+  Education: … · Location: …", Facebook's `og:title` "Name | Place" and its
+  description; `og:image` is the picture's address — named, never fetched by
+  the reader. Pace: one read at a time, `NEXUS_BROWSER_GAP_MS` apart, at most
+  6 visits to one network in 10 minutes (`BrowserError::Later` — not a
+  refusal, nothing is spent on it); the whole read ≤100 s. A walled first
+  visit to a network not asked of for an hour is asked once more, 20 s later
+  (LinkedIn turns a first visit after a while away and lets the next in) —
+  only then, never while a network is being asked of a lot. Used by
+  `read_page` (the fallback after `website::fetch`) and by profile enrichment
+  for `linkedin.com` and `facebook.com` (`enrich::profile_with` →
+  `via_browser`, ≤4 per call), and by nothing else.
 - **agent.rs** — the LLM-led investigation (§4 `agent_investigate`). The
   model drives, the code verifies. Seed, no model: the subject's own
   addresses and numbers, one name search, the light pass over the handles it
@@ -459,7 +515,12 @@ pub async fn serve(cfg: Config) -> anyhow::Result<()>; // bind 127.0.0.1:NEXUS_P
   guess addresses from; a
   page that refuses fetchers — LinkedIn and Facebook answer only real
   browsers — is answered with what the search engine holds of that exact page,
-  a title and a short summary, `from: "search_engine"`),
+  a title and a short summary, `from: "search_engine"`; with the browser
+  reader on, those two are read by it first — `via: "browser"`, the rendered
+  text, and `photo`, the address the page names as its picture, filed as an
+  `image` of the subject when the page is one graded as about them; at most
+  6 such reads a run, and one held back for pace comes back `Later`, not as
+  a refusal — nothing is spent on it),
   `search_name {name}`, `sweep_handle {handle, full?}` (the model may ask for the full site list on a
   reason of its own — at most twice a run, never twice for one handle), `enrich_profile {handle}`,
   `pivot_sites {}`, `check_email {email}`, `phone_facts {phone}`,
@@ -485,7 +546,14 @@ pub async fn serve(cfg: Config) -> anyhow::Result<()>; // bind 127.0.0.1:NEXUS_P
   `sweep_handle` on a handle that got the light pass and has since been
   vouched for runs the full site list — once.
   A phone scan stamps the number `scanned_at` / `scan_job`, as e-mail and
-  image scans do.
+  image scans do. Photos: the picture a profile shows is filed as the
+  subject's `image` once identity has vouched for the profile (`tasks.rs`
+  `link_profile_facts`; the page tool files one when the page is graded as
+  about the subject, or is a profile of theirs on file), and the run searches
+  the subject's images that were never searched — at most twice, each an
+  action — so the photo exposure class is examined once there is a photo to
+  search (the ordered `investigate` does the same at its step ⑦). What that
+  search lists is not what carries the photo: see the exposure read.
   Stops: the model says done · turn, time or action budget · two turns in a
   row that did nothing new (every action refused or already done — a real
   answer that came back empty is a finding) · three model failures in a row.
@@ -514,7 +582,7 @@ pub async fn serve(cfg: Config) -> anyhow::Result<()>; // bind 127.0.0.1:NEXUS_P
   pivot suggestion cards w/ one-click run. Story tab: dossier.md + brief.md
   rendered (tiny in-house md renderer), copy/download, "push to archon".
 - Settings modal writes to `localStorage: nexus_settings` `{hub_url,hub_token,
-  flowsint_url,openplanter_bin,archon_url,laya_url,jev_url,jev_api_key}` →
+  flowsint_url,openplanter_bin,archon_url,laya_url,jev_url,jev_api_key,browser}` →
   `POST /api/admin/config` (server merges runtime-overridable connector
   settings; env stays default). → so ADD `POST /api/admin/config` accepting a
   partial Config JSON (subset fields above, db path NOT overridable),

@@ -178,7 +178,7 @@ const server = http.createServer(async (req, res) => {
     llmState = body?.state === 'up' ? 'up' : 'unset';
     return json(res, 200, { ok: true, llm: llmState });
   }
-  if (p === '/api/health') return json(res, 200, { ok: true, version: 'stub-round6', connectors: { hub: 'up', flowsint: 'up', openplanter: 'up', archon: 'up', laya: 'up', llm: llmState } });
+  if (p === '/api/health') return json(res, 200, { ok: true, version: 'stub-round6', connectors: { hub: 'up', flowsint: 'up', openplanter: 'up', archon: 'up', laya: 'up', jev: 'unset', llm: llmState, browser: 'unset' } });
   if (p === '/api/cases' && req.method === 'GET') return json(res, 200, { cases: [CASE] });
   if (p === `/api/cases/${CASE_ID}`) return json(res, 200, { case: CASE, stats: { entities: NODES.length, relations: EDGES.length, evidence: 0, tasks: 0 } });
   if (p === `/api/cases/${CASE_ID}/graph`) return json(res, 200, GRAPH);

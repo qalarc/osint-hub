@@ -166,7 +166,7 @@ fn clean(s: &str) -> String {
     crate::connectors::enrich::unescape(&stripped).split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
-fn attrs_of(s: &str) -> std::collections::HashMap<String, String> {
+pub(crate) fn attrs_of(s: &str) -> std::collections::HashMap<String, String> {
     static ATTR: OnceLock<regex::Regex> = OnceLock::new();
     rx(&ATTR, r#"(?is)([a-z_:\-]+)\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'>]+))"#)
         .captures_iter(s)

@@ -33,11 +33,11 @@ function list(s: string): string[] {
 // two rows each: the whole form should fit a laptop viewport without scrolling
 const FIELDS: Array<{ key: ListKey; label: string; hint: string; rows: number }> = [
   { key: 'aliases', label: 'also known as', hint: 'nicknames, other spellings, maiden name', rows: 2 },
-  { key: 'usernames', label: 'usernames / handles', hint: 'the ones already known — more are derived and swept', rows: 2 },
+  { key: 'usernames', label: 'usernames / handles', hint: 'the ones already known — more are derived and swept · a profile address (https://linkedin.com/in/…) is taken as its handle and profile', rows: 2 },
   { key: 'emails', label: 'email addresses', hint: 'registrations + breach footprint follow', rows: 2 },
   { key: 'phones', label: 'phone numbers', hint: 'E.164 preferred, e.g. +61 4xx xxx xxx', rows: 2 },
   { key: 'domains', label: 'domains / websites', hint: 'one per line', rows: 2 },
-  { key: 'images', label: 'photo URLs', hint: 'https://… — reverse-image search finds where it appears', rows: 2 },
+  { key: 'images', label: 'photo URLs', hint: 'https://… — reverse-image search finds where it appears (a profile’s own picture is picked up when the browser reader is on)', rows: 2 },
 ];
 
 export function openIntakeModal(opts: IntakeOptions): void {

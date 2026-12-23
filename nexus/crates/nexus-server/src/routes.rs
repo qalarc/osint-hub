@@ -81,6 +81,7 @@ async fn health(State(state): State<Arc<AppState>>) -> Json<Value> {
         "connectors": {
             "hub": hub, "flowsint": flowsint, "openplanter": openplanter,
             "archon": archon, "laya": laya, "jev": jev, "llm": llm,
+            "browser": crate::connectors::browser::BrowserCfg::from(&cfg).state(),
         }
     }))
 }
@@ -1029,6 +1030,10 @@ fn link_once(
 /// to it (`uses`, 0.9 — the analyst vouched for it). Without one the handles
 /// stand alone and `link_names` pulls the name behind them. Hub results the
 /// caller already holds are ingested on their identifiers before anything runs.
+/// A profile's address given among the `usernames`
+/// (`https://au.linkedin.com/in/…`) is the handle and its profile: both are
+/// filed, and the profile is read — by the browser reader where only a
+/// browser is let in.
 async fn apply_intake(state: &Arc<AppState>, case_id: &str, body: &Value) -> Result<Value, String> {
     let store = &state.store;
     let name = jstr(body, "name").filter(|n| !n.trim().is_empty()).map(|n| n.trim().to_string());
@@ -1123,8 +1128,20 @@ async fn apply_intake(state: &Arc<AppState>, case_id: &str, body: &Value) -> Res
         Ok((entity, created))
     };
     let mut first_handle: Option<nexus_core::Entity> = None;
+    // a profile's address given among the usernames is a handle with its
+    // place: both are filed, and the profile is read as a visitor would
+    let mut given_profiles: Vec<(nexus_core::Entity, String, String, String)> = Vec::new();
     for u in &usernames {
         let u = u.trim_start_matches('@');
+        if u.starts_with("http://") || u.starts_with("https://") {
+            let Some((platform, handle)) = crate::connectors::namesearch::profile_from_url(u) else { continue };
+            let (e, _) = add_id(EType::Username, &handle, json!({}))?;
+            if first_handle.is_none() {
+                first_handle = Some(e.clone());
+            }
+            given_profiles.push((e, platform, handle, u.to_string()));
+            continue;
+        }
         if !nexus_core::resolve::is_valid_handle(u) {
             continue;
         }
@@ -1144,6 +1161,21 @@ async fn apply_intake(state: &Arc<AppState>, case_id: &str, body: &Value) -> Res
     }
     for img in &list_of(body, "images") {
         add_id(EType::Image, img, json!({"url": img}))?;
+    }
+    for (handle, platform, name, url) in given_profiles {
+        let out = store
+            .add_entity(
+                case_id,
+                NewEntity::new(EType::SocialProfile, format!("{name} @ {platform}"))
+                    .with_confidence(0.9)
+                    .with_data(json!({"platform": platform, "host": platform, "url": url, "username": name, "source": "intake"})),
+            )
+            .map_err(|e| e.to_string())?;
+        let _ = store.render_doc(&out.entity.id);
+        link_once(store, case_id, &handle.id, &out.entity.id, crate::connectors::hub::REL_HAS_PROFILE, 0.9, "intake")?;
+        if !out.deduplicated {
+            made.push(json!({"id": out.entity.id, "etype": "social_profile", "label": out.entity.label, "created": true}));
+        }
     }
 
     // hub results the caller already has: a finished job on the hub, or a
