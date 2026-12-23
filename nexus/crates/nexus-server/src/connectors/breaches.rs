@@ -19,7 +19,7 @@ pub async fn email_breaches(
         return Ok(json!({
             "source": "hibp",
             "error": "HIBP_API_KEY not configured on this instance",
-            "hint": "set HIBP_API_KEY (haveibeenpwned.com/api/v3, $3.50/mo) — meanwhile flowsint email_to_breaches works when flowsint has keys",
+            "hint": "set HIBP_API_KEY (haveibeenpwned.com/api/v3 — a paid key, about US$4 a month billed yearly; e-mail and domain addresses only) — meanwhile Hudson Rock reads infostealer logs without one, and flowsint email_to_breaches works when flowsint has keys",
         }));
     };
     let url = format!(

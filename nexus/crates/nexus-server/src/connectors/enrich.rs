@@ -208,6 +208,29 @@ async fn get_json(http: &reqwest::Client, url: &str) -> Result<Value, String> {
     Ok(v)
 }
 
+/// How long to wait before asking again after a failure that reads as passing.
+const PASSING_PAUSE: std::time::Duration = std::time::Duration::from_secs(3);
+
+/// `get_json`, asked once more when the failure reads as passing — a
+/// connection that did not complete, a 5xx, a body cut short. A refusal for
+/// quota is not passing: the pause it starts is its answer, and asking again
+/// would spend a request to learn the same thing.
+async fn get_json_twice(http: &reqwest::Client, url: &str, pause: std::time::Duration) -> Result<Value, String> {
+    let first = match get_json(http, url).await {
+        Ok(v) => return Ok(v),
+        Err(e) => e,
+    };
+    if !is_passing(&first) {
+        return Err(first);
+    }
+    tokio::time::sleep(pause).await;
+    get_json(http, url).await.map_err(|again| format!("{first}; asked again: {again}"))
+}
+
+fn is_passing(err: &str) -> bool {
+    err.contains("unreachable") || err.contains("HTTP 5") || err.contains("bad JSON")
+}
+
 async fn get_text(http: &reqwest::Client, url: &str) -> Result<String, String> {
     let resp = http
         .get(url)
@@ -487,7 +510,7 @@ async fn via_browser(
 
 pub async fn commit_authors(http: &reqwest::Client, email: &str) -> Result<Vec<(String, Option<String>)>, String> {
     let url = format!("https://api.github.com/search/commits?q=author-email:{}&per_page=30", urlenc(email));
-    let v = get_json(http, &url).await?;
+    let v = get_json_twice(http, &url, PASSING_PAUSE).await?;
     let mut out: Vec<(String, Option<String>)> = Vec::new();
     for it in v.get("items").and_then(|i| i.as_array()).into_iter().flatten() {
         let Some(login) = it.pointer("/author/login").and_then(|l| l.as_str()) else { continue };
@@ -643,6 +666,58 @@ mod tests {
         assert_eq!(clean_display("abrown", "abrown"), None, "handle echo is not a name");
         assert_eq!(clean_display("", "x"), None);
         assert_eq!(clean_display(":fire: Ada", "xdev").as_deref(), Some("Ada"), "shortcode emoji stripped");
+    }
+
+    #[test]
+    fn only_a_passing_failure_is_asked_again() {
+        assert!(is_passing("api.github.com HTTP 502 Bad Gateway"));
+        assert!(is_passing("api.github.com unreachable: connection reset by peer"));
+        assert!(is_passing("api.github.com bad JSON: EOF while parsing"));
+        assert!(!is_passing("GitHub rate limit reached (key-less quota is 60/hour — set GITHUB_TOKEN for 5,000/hour)"));
+        assert!(!is_passing("no such profile (404)"));
+        assert!(!is_passing("api.github.com HTTP 404 Not Found"));
+    }
+
+    /// A local server that answers each connection with the next line of
+    /// `replies`; the count is how many connections it took.
+    async fn serve(replies: &'static [&'static str]) -> (String, std::sync::Arc<std::sync::atomic::AtomicUsize>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://127.0.0.1:{}/commits", listener.local_addr().unwrap().port());
+        let taken = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counter = taken.clone();
+        tokio::spawn(async move {
+            for reply in replies {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let mut buf = [0u8; 1024];
+                let _ = sock.read(&mut buf).await;
+                sock.write_all(reply.as_bytes()).await.unwrap();
+            }
+        });
+        (url, taken)
+    }
+
+    const GATEWAY: &str = "HTTP/1.1 502 Bad Gateway\r\ncontent-length: 0\r\n\r\n";
+    const ANSWER: &str = "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: 12\r\nconnection: close\r\n\r\n{\"items\":[]}";
+    const FORBIDDEN: &str = "HTTP/1.1 403 Forbidden\r\ncontent-length: 0\r\nconnection: close\r\n\r\n";
+
+    #[tokio::test]
+    async fn a_passing_failure_is_asked_once_more() {
+        let http = reqwest::Client::builder().no_proxy().build().unwrap();
+        let (url, taken) = serve(&[GATEWAY, ANSWER]).await;
+        let v = get_json_twice(&http, &url, std::time::Duration::from_millis(10)).await.unwrap();
+        assert!(v.get("items").is_some(), "{v}");
+        assert_eq!(taken.load(std::sync::atomic::Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn a_refusal_is_not_asked_again() {
+        let http = reqwest::Client::builder().no_proxy().build().unwrap();
+        let (url, taken) = serve(&[FORBIDDEN]).await;
+        let err = get_json_twice(&http, &url, std::time::Duration::from_millis(10)).await.unwrap_err();
+        assert!(err.ends_with("HTTP 403 Forbidden"), "{err}");
+        assert_eq!(taken.load(std::sync::atomic::Ordering::SeqCst), 1, "one refusal is the answer");
     }
 
     #[test]
