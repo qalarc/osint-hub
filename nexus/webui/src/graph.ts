@@ -190,9 +190,10 @@ export interface GraphFilterState {
 }
 
 /** Saved graph views — client-side node filters over existing data. */
-export type SavedView = 'all' | 'verified' | 'sweep' | 'people' | 'noisy';
+export type SavedView = 'chain' | 'all' | 'verified' | 'sweep' | 'people' | 'noisy';
 
 export const SAVED_VIEWS: Array<[SavedView, string]> = [
+  ['chain', "the subject's chain"],
   ['all', 'all'],
   ['verified', 'verified hits'],
   ['sweep', 'sweep candidates'],
@@ -313,7 +314,7 @@ export class GraphView {
   readonly cy: cytoscape.Core;
   private layoutName: LayoutName = 'fcose';
   private filters: GraphFilterState = { search: '', hiddenEtypes: new Set() };
-  private savedView: SavedView = 'all';
+  private savedView: SavedView = 'chain';
   private entityById = new Map<string, Entity>();
   private ro: ResizeObserver | null = null;
   private busyIds = new Set<string>();
@@ -564,12 +565,49 @@ export class GraphView {
     const hasUrl = typeof d.url === 'string' && d.url.length > 0;
     const noisy = d.noisy === true;
     switch (this.savedView) {
+      case 'chain': return this.inSubjectChain(id, e, d);
       case 'verified': return hasUrl && !noisy && e.confidence >= 0.8;
       case 'sweep': return d.method === 'person_sweep';
       case 'people': return String(e.etype) === 'person';
       case 'noisy': return noisy;
       default: return true;
     }
+  }
+
+  /**
+   * A handle the case can call the subject's, for the chain view: identity
+   * scores it 40 or better (possible or likely), a profile behind it publishes
+   * the subject's name, or somebody vouched for it — the analyst at intake, or
+   * a profile or site of the subject's.
+   */
+  private isSubjectHandle(d: Record<string, unknown>): boolean {
+    const score = typeof d.identity_score === 'number' ? d.identity_score : 0;
+    return score >= 40 || d.name_match === true || d.origin === 'provided' || d.origin === 'linked';
+  }
+
+  /**
+   * The subject's chain, and nothing else: the person, their identifiers,
+   * organisations, sites, photos and articles; a handle only once the case can
+   * call it theirs; a profile only behind such a handle. What a name search or
+   * a guess turned up and nobody vouched for — other people, mostly — is one
+   * dropdown away ("all").
+   */
+  private inSubjectChain(id: string, e: Entity, d: Record<string, unknown>): boolean {
+    const etype = String(e.etype);
+    if (etype !== 'username' && etype !== 'social_profile') return true;
+    if (etype === 'username') return this.isSubjectHandle(d);
+    let keep = false;
+    this.cy.getElementById(id).connectedEdges().connectedNodes().forEach((m) => {
+      const me = this.entityById.get(m.id());
+      if (!me) return;
+      const mt = String(me.etype);
+      if (mt === 'username') {
+        if (this.isSubjectHandle((me.data ?? {}) as Record<string, unknown>)) keep = true;
+      } else if (mt !== 'social_profile') {
+        keep = true;
+      }
+    });
+    return keep;
   }
 
   applyFilters(): void {

@@ -238,6 +238,17 @@ async function run() {
 
   // ---------------------------------------------------------------- B. saved views
   const counter = () => textOf('.view-counter');
+  // the first look is the subject's chain: the person and what is tied to
+  // them, not every account that shares a handle string
+  check("saved views: opens on the subject's chain — handles nobody vouched for hidden, identifiers shown",
+    (await evaljs(`document.querySelector('.view-sel').value`)) === 'chain' &&
+    (await evaljs(`__nexus.graph.cy.getElementById('e-person').hasClass('filtered')`)) === false &&
+    (await evaljs(`__nexus.graph.cy.getElementById('e-email').hasClass('filtered')`)) === false &&
+    (await evaljs(`__nexus.graph.cy.getElementById('e-h1').hasClass('filtered')`)) === true &&
+    (await evaljs(`__nexus.graph.cy.getElementById('e-user2').hasClass('filtered')`)) === true,
+    await counter());
+  await setVal('.view-sel', 'all');
+  await sleep(150);
   check('saved views: counter all = 19 of 19', (await counter()).trim() === '19 of 19 shown', await counter());
   await setVal('.view-sel', 'verified');
   await sleep(150);

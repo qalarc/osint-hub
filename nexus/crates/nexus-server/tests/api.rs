@@ -1107,9 +1107,9 @@ async fn t25_the_investigation_stops_at_its_budget_and_refuses_repeats_and_bad_a
     let dir = tempdir();
     let (search, queries) = spawn_mock_search(json!([{"title": "T", "link": "https://t.example/a", "content": "c", "refer": "ref_1"}])).await;
     let (glm, model) = spawn_mock_glm(&[
-        r#"{"reason":"first","actions":[{"tool":"web_search","args":{"query":"first query"}}]}"#,
-        r#"{"reason":"a repeat, a bad handle, then a new one","actions":[{"tool":"web_search","args":{"query":"first query"}},{"tool":"sweep_handle","args":{"handle":"not a handle!"}},{"tool":"web_search","args":{"query":"second query"}}]}"#,
-        r#"{"reason":"once more","actions":[{"tool":"web_search","args":{"query":"third query"}}]}"#,
+        r#"{"reason":"first","actions":[{"tool":"web_search","args":{"query":"Alexei Brown qalarc"}}]}"#,
+        r#"{"reason":"a repeat, a bad handle, then a new one","actions":[{"tool":"web_search","args":{"query":"Alexei Brown qalarc"}},{"tool":"sweep_handle","args":{"handle":"not a handle!"}},{"tool":"web_search","args":{"query":"Alexei Brown Sydney"}}]}"#,
+        r#"{"reason":"once more","actions":[{"tool":"web_search","args":{"query":"Alexei Brown github"}}]}"#,
         r###"{"reason":"the budget is spent","done":true,"summary":"## Notes\n\nThree searches."}"###,
     ])
     .await;
@@ -1143,7 +1143,7 @@ async fn t25_the_investigation_stops_at_its_budget_and_refuses_repeats_and_bad_a
     let tl = api(&base, "GET", &format!("/api/cases/{id}/timeline"), None).await;
     let report = tl["events"].as_array().unwrap().iter().find(|e| e["kind"] == "agent").cloned().expect("agent report");
     assert_eq!(report["detail"]["summary_by"], "model");
-    assert_eq!(*queries.lock().unwrap(), vec!["first query".to_string(), "second query".to_string(), "third query".to_string()], "a repeat costs nothing");
+    assert_eq!(*queries.lock().unwrap(), vec!["Alexei Brown qalarc".to_string(), "Alexei Brown Sydney".to_string(), "Alexei Brown github".to_string()], "a repeat costs nothing");
     let logs = log_lines(&done);
     assert!(logs.iter().any(|l| l.contains("refused — this query was already run")), "{logs:?}");
     assert!(logs.iter().any(|l| l.contains("refused — a handle is 2–39 characters")), "{logs:?}");
@@ -1154,7 +1154,7 @@ async fn t26_an_identifier_the_case_does_not_tie_to_the_subject_is_not_checked()
     let dir = tempdir();
     let (glm, model) = spawn_mock_glm(&[
         r#"{"reason":"try what is not on file","actions":[{"tool":"check_email","args":{"email":"stranger@example.com"}},{"tool":"phone_facts","args":{"phone":"+61400000000"}},{"tool":"reverse_image","args":{"url":"https://x.example/me.jpg"}}]}"#,
-        r#"{"reason":"and a tool off the list","actions":[{"tool":"enrich_profile","args":{"handle":"ghost"}},{"tool":"web_search","args":{"query":"anything"}},{"tool":"search_name","args":{"name":"Alexei Brown"}}]}"#,
+        r#"{"reason":"and a tool off the list","actions":[{"tool":"enrich_profile","args":{"handle":"ghost"}},{"tool":"web_search","args":{"query":"Alexei Brown Sydney"}},{"tool":"search_name","args":{"name":"Alexei Brown"}}]}"#,
         r#"{"reason":"nothing to do","done":true,"summary":"Nothing on file."}"#,
     ])
     .await;
@@ -1728,6 +1728,101 @@ async fn t41_a_profile_address_given_at_intake_is_the_handle_and_its_profile() {
     assert!(!nodes.iter().any(|n| n["label"].as_str().is_some_and(|l| l.contains("harbourlight") || l.contains("wikipedia"))), "{g}");
 }
 
+/// A model that hands back the telling of the tools — a type name, the words
+/// of the advice, a made-up example (2026-12-23) — is refused before anything
+/// is asked of the network or filed in the case, and two such turns end the
+/// run of their own accord.
+#[tokio::test]
+async fn t42_placeholders_are_refused_and_an_idle_finish_says_what_it_was() {
+    let dir = tempdir();
+    let (hub, scans) = spawn_recording_hub(true).await;
+    let (glm, model) = spawn_mock_glm(&[
+        r#"{"reason":"A bare search for a name finds namesakes","actions":[{"tool":"search_name","args":{"name":"John Doe"}},{"tool":"read_page","args":{"url":"https://example.com/a"}},{"tool":"sweep_handle","args":{"handle":"string"}}]}"#,
+        r#"{"reason":"The investigation is starting","actions":[{"tool":"web_search","args":{"query":"add an employer, a place, or a topic"}},{"tool":"web_search","args":{"query":"Alexei Brown","domain":"optional"}},{"tool":"search_name","args":{"name":"a place"}}]}"#,
+        r###"{"reason":"The investigation is finished. The subject's profiles and public pages have been searched.","done":true,"summary":"## Notes\n\nAll searched."}"###,
+    ])
+    .await;
+    let mut cfg = test_config(&dir);
+    cfg.connectors.hub_url = hub;
+    cfg.connectors.glm_api_key = Some("test-key".into());
+    cfg.connectors.glm_api_base = glm;
+    let base = spawn_app(cfg).await;
+    let (id, pid) = person_case(&base).await;
+    let t = api(&base, "POST", &format!("/api/cases/{id}/tasks"), Some(json!({
+        "kind": "agent_investigate", "target": pid,
+        "params": {"seed_names": false, "tools": ["search_name", "read_page", "sweep_handle", "web_search"]}
+    })))
+    .await;
+    let done = wait_task(&base, t["task"]["id"].as_str().unwrap()).await;
+    assert_eq!(done["status"], "done", "{done}");
+    let logs = log_lines(&done);
+    for said in ["is a placeholder, not anyone's name", "is a placeholder, not a page", "is a word, not a handle", "only instruction words", "is not a site"] {
+        assert!(logs.iter().any(|l| l.contains(said)), "{said}: {logs:?}");
+    }
+    // nothing of it reached the hub, or the case
+    assert!(scans.lock().unwrap().is_empty(), "no sweep was asked of the hub");
+    let g = api(&base, "GET", &format!("/api/cases/{id}/graph"), None).await;
+    let filed: Vec<&str> = g["nodes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|n| matches!(n["etype"].as_str(), Some("username" | "social_profile" | "email" | "phone" | "image" | "website" | "org")))
+        .map(|n| n["label"].as_str().unwrap_or(""))
+        .collect();
+    assert!(filed.is_empty(), "nothing filed: {filed:?}");
+    // the model is told, in the next turn's ledger
+    let requests = model.lock().unwrap().requests.clone();
+    assert!(user_message(&requests[1]).contains("is a placeholder, not anyone's name"), "{}", user_message(&requests[1]));
+    // two turns of it, and the run stops of its own accord — before the model's word is needed
+    let summary = done["summary"].as_str().unwrap();
+    assert!(summary.contains("stopped because two turns in a row did nothing new") && summary.contains("0 search(es)"), "{summary}");
+    assert_eq!(requests.len(), 3, "two turns, then one call for the closing summary: {}", requests.len());
+    let tl = api(&base, "GET", &format!("/api/cases/{id}/timeline"), None).await;
+    let agent = tl["events"].as_array().unwrap().iter().find(|e| e["kind"] == "agent").cloned().expect("the run's record");
+    assert_eq!((agent["detail"]["finished_idle"].as_bool(), agent["detail"]["productive"].as_u64()), (Some(false), Some(0)), "{agent}");
+}
+
+/// A "finished" said after nothing the model asked for succeeded is recorded
+/// as that, beside the model's own summary — never as a clean finish.
+#[tokio::test]
+async fn t43_a_finished_that_did_nothing_is_said_to_be_one() {
+    let dir = tempdir();
+    let (hub, scans) = spawn_recording_hub(true).await;
+    let (glm, _model) = spawn_mock_glm(&[
+        r#"{"reason":"A bare search for a name","actions":[{"tool":"search_name","args":{"name":"Jane Doe"}}]}"#,
+        r###"{"reason":"The investigation is finished. Everything has been searched.","done":true,"summary":"## Notes\n\nAll searched."}"###,
+    ])
+    .await;
+    let mut cfg = test_config(&dir);
+    cfg.connectors.hub_url = hub;
+    cfg.connectors.glm_api_key = Some("test-key".into());
+    cfg.connectors.glm_api_base = glm;
+    let base = spawn_app(cfg).await;
+    let (id, pid) = person_case(&base).await;
+    let t = api(&base, "POST", &format!("/api/cases/{id}/tasks"), Some(json!({
+        "kind": "agent_investigate", "target": pid, "params": {"seed_names": false, "tools": ["search_name"]}
+    })))
+    .await;
+    let done = wait_task(&base, t["task"]["id"].as_str().unwrap()).await;
+    assert_eq!(done["status"], "done", "{done}");
+    assert!(scans.lock().unwrap().is_empty());
+    let summary = done["summary"].as_str().unwrap();
+    assert!(
+        summary.contains("stopped because the model said it was finished, but no search, page read or sweep it asked for had succeeded"),
+        "{summary}"
+    );
+    assert!(log_lines(&done).iter().any(|l| l.contains("not one search, page read or sweep it asked for succeeded")), "{}", done["summary"]);
+    let tl = api(&base, "GET", &format!("/api/cases/{id}/timeline"), None).await;
+    let agent = tl["events"].as_array().unwrap().iter().find(|e| e["kind"] == "agent").cloned().expect("the run's record");
+    assert_eq!((agent["detail"]["finished_idle"].as_bool(), agent["detail"]["productive"].as_u64(), agent["detail"]["summary_by"].as_str()), (Some(true), Some(0), Some("model")), "{agent}");
+    // the model's summary is kept — with what it was said beside it
+    let g = api(&base, "GET", &format!("/api/cases/{id}/graph"), None).await;
+    let article = g["nodes"].as_array().unwrap().iter().find(|n| n["label"] == "Investigation notes — Alexei Brown").cloned().expect("the narrative is filed");
+    let d = api(&base, "GET", &format!("/api/entities/{}/doc", article["id"].as_str().unwrap()), None).await;
+    let doc = d["doc"].as_str().unwrap();
+    assert!(doc.contains("declared this investigation finished, but not one search, page read or sweep it asked for succeeded") && doc.contains("All searched."), "{doc}");
+}
+
 #[tokio::test]
 async fn t38_confirming_an_address_a_website_listed_makes_it_the_subjects() {
     let dir = tempdir();
@@ -1830,7 +1925,7 @@ async fn t33_when_the_model_cannot_summarise_the_record_gives_its_own_account() 
     let dir = tempdir();
     let (search, _queries) = spawn_mock_search(json!([{"title": "T", "link": "https://t.example/a", "content": "c", "refer": "ref_1"}])).await;
     let (glm, model) = spawn_mock_glm(&[
-        r#"{"reason":"one search","actions":[{"tool":"web_search","args":{"query":"first query"}}]}"#,
+        r#"{"reason":"one search","actions":[{"tool":"web_search","args":{"query":"Alexei Brown qalarc"}}]}"#,
         // nothing left in the script: the call for a summary is refused
     ])
     .await;

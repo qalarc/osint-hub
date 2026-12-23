@@ -554,9 +554,28 @@ pub async fn serve(cfg: Config) -> anyhow::Result<()>; // bind 127.0.0.1:NEXUS_P
   action — so the photo exposure class is examined once there is a photo to
   search (the ordered `investigate` does the same at its step ⑦). What that
   search lists is not what carries the photo: see the exposure read.
+  Values, not the telling of the tools (2026-12-23: a model handed back the
+  help text itself — "string" for a type, "add an employer" for advice, "John
+  Doe" and "example.com" out of its own head — and 119 strangers' accounts
+  were filed before anyone looked). The tool text is written so nothing in it
+  reads as a value, and what the model passes is checked before anything is
+  asked of the network: `search_name` refuses a placeholder name (a
+  well-known stand-in, or nothing but instruction words — `GLUE`,
+  `PLACEHOLDER_NAMES`), `sweep_handle` a guessed handle made of such words,
+  `read_page` a reserved example address or a word, `web_search` a query or
+  a `domain` made of them. Each is a refusal: nothing is filed, no quota is
+  spent, and the model is told why. A web search that has stopped answering
+  for good (HTTP 429, a quota or rate limit spent, a key refused) is not
+  called again in that run — the model is told once, in the view and in the
+  ledger, and the `agent` event records `web_search: "unavailable — …"`.
   Stops: the model says done · turn, time or action budget · two turns in a
   row that did nothing new (every action refused or already done — a real
   answer that came back empty is a finding) · three model failures in a row.
+  A `done` said after nothing the model asked for succeeded (`productive: 0`
+  — the seed's work is not counted) is recorded as that: the stop reads "the
+  model said it was finished, but no search, page read or sweep it asked for
+  had succeeded", the `agent` event carries `finished_idle: true`, and the
+  model's summary is filed under a NEXUS note saying so.
   A run that stopped
   short of the model's `done` is asked once for its summary; nothing usable
   comes back, and NEXUS files the record's own account, labelled as such
@@ -573,7 +592,15 @@ pub async fn serve(cfg: Config) -> anyhow::Result<()>; // bind 127.0.0.1:NEXUS_P
   amber warnings; panels with corner ticks. Zero external runtime requests.
 - Panes: left case rail (cases, connector health dots, new case); center
   graph canvas (etype color map, label+, click select, shift-click = path
-  mode A→B, search + type filter chips, layout buttons force/grid/circle);
+  mode A→B, search + type filter chips, layout buttons force/grid/circle).
+  The graph opens on the saved view `chain` — **the subject's chain**: the
+  person, their identifiers, organisations, sites, photos and articles; a
+  handle only once the case can call it theirs (identity ≥ 40, a profile
+  behind it publishing the name, or origin `provided` / `linked`); a profile
+  only behind such a handle. Everything else a name search or a guess turned
+  up is hidden and counted ("23 of 206 shown") — `views: all` shows it;
+  other views: verified hits, sweep candidates, people only, noisy suspects.
+  (`GraphView.inSubjectChain`, `graph.ts`.)
   right inspector drawer (entity fields, relations list, evidence list,
   wiki doc editor w/ render button, action buttons: hub scan / flowsint
   enrich / openplanter research / archon ground / pivots); bottom console

@@ -157,7 +157,14 @@ best-effort, and how to configure each.
   of one network in ten minutes, six per run — and a page held back for pace
   is "not read yet", not refused. A
   page that reads comes back with the other pages of its site it links to, so
-  the model follows real links instead of guessing addresses. Every turn
+  the model follows real links instead of guessing addresses. What the model
+  passes is checked before anything is asked of the network (2026-12-23): a
+  placeholder — "string" for a type, the words of the advice, "John Doe",
+  "example.com" — is refused, nothing is filed and no quota is spent. A web
+  search that has stopped answering for good (a spent quota, a rate limit) is
+  not called again in that run: the model is told once. A "finished" said
+  after nothing it asked for succeeded is recorded as that, beside its
+  summary — and two turns of nothing end the run of their own accord. Every turn
   is on the timeline (`agent_step`) and in the console with its reason; the
   summary becomes the person's narrative and an "Investigation notes"
   article — asked for once more when a run stops short of the model's last

@@ -188,8 +188,15 @@ silently rewritten.
 
 ## Tabs reference
 
-- **Graph** — the evidence map. Nodes colored by etype (chips are legend and
-  filters), label search, force / grid / circle layouts, fit view.
+- **Graph** — the evidence map. It opens on **the subject's chain**: the
+  person, their identifiers, organisations, sites, photos and articles, a
+  handle only once the case can call it theirs (identity 40 or better, a
+  profile that publishes their name, or one given for them or linked from
+  theirs), and a profile only behind such a handle. What a name search or a
+  guess turned up and nobody vouched for — other people, mostly — is hidden,
+  counted beside the view ("23 of 206 shown"); pick \`views: all\` to see it.
+  Nodes colored by etype (chips are legend and filters), label search,
+  force / grid / circle layouts, fit view.
   Shift-click two nodes for the shortest connection path.
 - **Console** — task queue with status, ingested entity / relation / evidence
   counts, and expandable per-task SSE logs (the last 500 lines are kept).
