@@ -10,7 +10,11 @@ Two layers, one investigation stack:
   article briefs. See `nexus/docs/ARCHITECTURE.md`. Subject intake queues an
   investigation: **LLM-led** where the instance has a model key (`GLM_API_KEY`
   — a model reads what is known and chooses each next lookup, within budgets
-  and rules fixed in code), otherwise the ordered pathway.
+  and rules fixed in code), otherwise the ordered pathway. An optional
+  **browser reader** (`NEXUS_BROWSER`, off by default) reads the pages that
+  answer only a real browser — LinkedIn, Facebook — with an on-server Chrome,
+  logged out and as a visitor, which is what puts a profile's photo address on
+  file for the reverse-image search.
 
 ```
 NEXUS quickstart:

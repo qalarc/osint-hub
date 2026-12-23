@@ -10,7 +10,9 @@
 //!   > reliable platform > single tool > login wall).
 //! - email   → registrations + facts as evidence and attributes on the email.
 //! - phone   → number facts (carrier, country…) + registrations on the phone.
-//! - image   → pages hosting the image, as evidence on the image entity.
+//! - image   → what the reverse-image search lists, as evidence on the image
+//!   entity, each row carrying the hub's page check: a page carries the photo
+//!   only when its own markup names the photo's address (`photo_on_page`).
 //!
 //! Soft-404 hits (sites that answer 200 for any username) never become graph
 //! nodes: they stay on the identifier as 0.1-confidence evidence, so the graph
@@ -60,6 +62,8 @@ pub struct HubHit {
     pub reason: String,
     /// What the hub's own page check saw: confirmed / up / gone / blocked / error.
     pub check: Option<String>,
+    /// The page's own title, as that check read it — whose page it is.
+    pub check_title: Option<String>,
 }
 
 impl HubHit {
@@ -480,6 +484,7 @@ pub fn parse_hits(v: &Value, results: &[HubResult]) -> Vec<HubHit> {
                 tier,
                 reason: h.get("reason").and_then(|s| s.as_str()).unwrap_or("").to_string(),
                 check: h.get("check").and_then(|c| c.get("state")).and_then(|s| s.as_str()).map(String::from),
+                check_title: h.get("check").and_then(|c| c.get("title")).and_then(|s| s.as_str()).filter(|t| !t.is_empty()).map(String::from),
             });
         }
         return out;
@@ -526,6 +531,7 @@ pub fn parse_hits(v: &Value, results: &[HubResult]) -> Vec<HubHit> {
                     "single tool".into()
                 },
                 check: None,
+                check_title: None,
             });
         }
     }
@@ -1117,28 +1123,54 @@ fn ingest_image(
     job: &HubJob,
     counts: &mut IngestCounts,
 ) -> Result<String, String> {
+    // What a reverse-image search lists is not what carries the photo: its
+    // results are pages with this image or ones like it. The hub read each
+    // page — one whose own markup names the photo's address carries it; the
+    // rest are look-alikes (or a copy under another address, which this check
+    // cannot see), or pages that would not be read.
     let mut pages = 0usize;
+    let mut listed = 0usize;
+    let mut unread = 0usize;
     for hit in hits {
         let Some(url) = hit.url.as_deref() else { continue };
+        let carries = hit.check.as_deref() == Some("confirmed");
+        if matches!(hit.check.as_deref(), None | Some("blocked") | Some("error")) {
+            unread += 1;
+        }
+        let whose = hit.check_title.as_deref().map(|t| format!("{t} — ")).unwrap_or_default();
+        let what = match hit.check.as_deref() {
+            Some("confirmed") => "carries this photo: the page names the photo's own address",
+            Some("up") => "an image like it: the page, as read, does not name the photo's address — a look-alike, or a copy under another address",
+            Some("gone") => "is gone",
+            _ => "could not be read to check",
+        };
         if add_evidence_once(
             store, case_id, &image.id, "tool_result",
-            &format!("{}: {}", hit.tools.join("+"), hit.site), Some(url),
-            &hit.reason,
-            json!({"tools": hit.tools, "job": job.id}),
-            0.6,
+            &format!("{}: {}", hit.tools.join("+"), hit.host), Some(url),
+            &format!("{whose}{what} ({})", hit.reason),
+            json!({"tools": hit.tools, "job": job.id, "photo_on_page": carries, "page_check": hit.check, "page_title": hit.check_title}),
+            if carries { 0.6 } else { 0.2 },
         )? {
             counts.evidence += 1;
-            pages += 1;
+            listed += 1;
+            pages += usize::from(carries);
         }
     }
     let mut data = image.data.clone();
     if let Some(obj) = data.as_object_mut() {
         obj.insert("scanned_at".into(), json!(nexus_core::now_iso()));
         obj.insert("pages".into(), json!(pages));
+        obj.insert("listed".into(), json!(listed));
+        obj.insert("unread".into(), json!(unread));
         obj.insert("scan_job".into(), json!(job.id));
     }
     let _ = store.update_entity(&image.id, nexus_core::EntityPatch {
         label: None, data: Some(data), pinned: None, confidence: None,
     });
-    Ok(format!("{pages} page{} hosting this image", if pages == 1 { "" } else { "s" }))
+    Ok(match (pages, listed) {
+        (_, 0) => String::from("no page listed"),
+        (0, _) => format!("{listed} page(s) listed with images like it — none names the photo's own address"),
+        (1, listed) => format!("1 page carries this photo ({listed} listed)"),
+        (n, listed) => format!("{n} pages carry this photo ({listed} listed)"),
+    })
 }

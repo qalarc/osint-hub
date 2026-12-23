@@ -697,6 +697,34 @@ fn link_profile_facts(
         .collect();
     let mut made = 0;
     for owner in &owners {
+        // the profile's picture is the person's, once the profile is: a photo
+        // for the reverse-image search, and for the exposure read
+        if let Some(photo) = e.avatar.as_deref().filter(|a| a.starts_with("https://")) {
+            if !e.is_org {
+                if let Ok(id) = ensure_identifier(
+                    state,
+                    &rec.case_id,
+                    owner,
+                    nexus_core::EType::Image,
+                    photo,
+                    "linked",
+                    json!({"url": photo, "from_profile": e.url, "source": "profile"}),
+                ) {
+                    if relate_once(
+                        store,
+                        &rec.case_id,
+                        &profile.id,
+                        &id.id,
+                        "mentions",
+                        0.8,
+                        "profile",
+                        json!({"title": format!("{} profile shows this photo", e.platform), "url": e.url}),
+                    ) {
+                        made += 1;
+                    }
+                }
+            }
+        }
         if let Some(addr) = e.email.as_deref().map(str::trim).filter(|a| a.contains('@') && !a.contains(' ')) {
             let addr = addr.to_ascii_lowercase();
             if let Ok(id) = ensure_identifier(
@@ -921,6 +949,10 @@ pub(crate) async fn enrich_and_link(state: &Arc<AppState>, rec: &Arc<TaskRec>, h
     let store = &state.store;
     let mut enriched = 0usize;
     let mut limit_noted = false;
+    // LinkedIn and Facebook have no profile API: the browser reader reads
+    // them, when it is on — a few per call, each a visit
+    let browser = crate::connectors::browser::BrowserCfg::from(&state.connectors());
+    let mut browser_budget = 4usize;
     for h in handles {
         let Ok(g) = nexus_core::load_graph(store, &rec.case_id) else { continue };
         let mut profiles = crate::connectors::identity::profiles_of(&g, &h.id);
@@ -936,11 +968,16 @@ pub(crate) async fn enrich_and_link(state: &Arc<AppState>, rec: &Arc<TaskRec>, h
         let mut budget = 5usize;
         for p in profiles {
             let platform = p.data.get("platform").or_else(|| p.data.get("host")).and_then(|x| x.as_str()).unwrap_or("");
-            if budget == 0 || p.data.get("enriched").is_some() || !enrich::supports(platform) {
+            let by_browser = enrich::read_by_browser(platform) && browser.enabled;
+            if budget == 0 || p.data.get("enriched").is_some() || !(enrich::supports(platform) || (by_browser && browser_budget > 0)) {
                 continue;
             }
             budget -= 1;
-            match enrich::profile(&state.http, platform, &h.label).await {
+            if by_browser {
+                browser_budget -= 1;
+            }
+            let page_url = p.data.get("url").and_then(|x| x.as_str());
+            match enrich::profile_with(&state.http, platform, &h.label, page_url, by_browser.then_some(&browser)).await {
                 Ok(e) => {
                     if let Err(err) = enrich::attach(store, &p.id, &e) {
                         log_line(rec, "warn", &format!("enrich {}: {err}", h.label));
@@ -948,14 +985,16 @@ pub(crate) async fn enrich_and_link(state: &Arc<AppState>, rec: &Arc<TaskRec>, h
                     }
                     enriched += 1;
                     let shown = e.display_name.as_deref().unwrap_or("no display name");
-                    log_line(rec, "info", &format!("{} @ {}: {shown}{}", h.label, platform, if e.avatar.is_some() { " · avatar" } else { "" }));
+                    // said in the record when the page was read by a browser, as a visitor
+                    let by = if by_browser { " — read by a browser, as a visitor" } else { "" };
+                    log_line(rec, "info", &format!("{} @ {}: {shown}{}{}", h.label, platform, if e.avatar.is_some() { " · avatar" } else { "" }, by));
                     if e.display_name.is_some() {
                         let _ = store.add_evidence(
                             nexus_core::NewEvidence::new(&rec.case_id, &p.id, "tool_result")
                                 .with_title(format!("{platform}: profile name “{shown}”"))
                                 .with_url(&e.url)
                                 .with_snippet(e.bio.clone().unwrap_or_default())
-                                .with_raw(json!({"platform": platform, "display_name": shown, "location": e.location, "avatar": e.avatar}))
+                                .with_raw(json!({"platform": platform, "display_name": shown, "location": e.location, "avatar": e.avatar, "read_by": if by_browser { "browser" } else { "fetch" }}))
                                 .with_confidence(0.9),
                         );
                     }
@@ -990,6 +1029,39 @@ pub(crate) async fn enrich_and_link(state: &Arc<AppState>, rec: &Arc<TaskRec>, h
         }
     }
     enriched
+}
+
+/// A photo of the subject's that nobody has searched yet — given at intake, or
+/// on a profile identity has vouched for — is searched, so the exposure read
+/// can speak to it. → what each search came to.
+pub(crate) async fn search_new_photos(
+    state: &Arc<AppState>,
+    cfg: &crate::config::ConnectorCfg,
+    rec: &Arc<TaskRec>,
+    person_id: &str,
+    at_most: usize,
+) -> Vec<(String, Result<String, String>)> {
+    let Ok(g) = nexus_core::load_graph(&state.store, &rec.case_id) else { return Vec::new() };
+    let fresh: Vec<nexus_core::Entity> = g
+        .edges
+        .iter()
+        .filter(|r| r.src == person_id && r.rel == "uses")
+        .filter_map(|r| g.node(&r.dst))
+        .filter(|n| n.etype.as_str() == "image" && n.data.get("scanned_at").is_none())
+        .take(at_most)
+        .cloned()
+        .collect();
+    let mut out = Vec::new();
+    for img in fresh {
+        let shown: String = img.label.chars().take(80).collect();
+        let came_to = crate::connectors::hub::scan_and_ingest(
+            &state.http, cfg, &state.store, &rec.case_id, Some(&img), "image", &img.label, false, false, logf(rec),
+        )
+        .await
+        .map(|(s, _)| s);
+        out.push((shown, came_to));
+    }
+    out
 }
 
 /// Score every handle of the person, write it back, flag collision profiles.
@@ -1297,6 +1369,17 @@ async fn run_investigate(
     let possible = scored.iter().filter(|s| (40..70).contains(&s.score)).count();
     if let Some(top) = scored.first() {
         log_line(rec, "info", &format!("  strongest: “{}” {}/100 ({})", top.label, top.score, top.verdict));
+    }
+    // … and the photos on file are searched, so the exposure read can speak to them
+    let photos = search_new_photos(state, cfg, rec, &person.id, 2).await;
+    if !photos.is_empty() {
+        log_line(rec, "info", "  photo search — the photos on file that nobody has searched yet");
+    }
+    for (shown, came_to) in photos {
+        match came_to {
+            Ok(s) => log_line(rec, "info", &format!("  photo search {shown} → {s}")),
+            Err(e) => log_line(rec, "warn", &format!("  photo search {shown}: {e}")),
+        }
     }
     let _ = state.store.add_timeline(
         nexus_core::NewEvent::new(&rec.case_id, "identity", format!("investigated {}", person.label))

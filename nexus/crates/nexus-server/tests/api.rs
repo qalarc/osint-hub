@@ -33,6 +33,8 @@ fn test_config(dir: &std::path::Path) -> Config {
             agent_model: String::new(),
             agent_effort: "medium".into(),
             websearch_url: "http://127.0.0.1:1/websearch".into(),
+            browser: None,
+            browser_networks: Vec::new(),
         },
     }
 }
@@ -1535,6 +1537,195 @@ async fn t36_the_model_may_ask_for_a_full_sweep_twice_at_most_and_never_twice_fo
         "the model is told it can ask: {}",
         user_message(&requests[1])
     );
+}
+
+/// A page only a browser gets, on the loopback: it says one thing in its
+/// markup and another once its script has run, loads a picture of its own and
+/// tries for one on another host, and keeps a sign-in wall next door. Every
+/// request it makes is written down.
+async fn spawn_stub_profile() -> (String, Arc<Mutex<Vec<String>>>) {
+    let hits = Arc::new(Mutex::new(Vec::new()));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let html = Arc::new(format!(
+        r#"<title>Rowan Vale - Harbourlight | LinkedIn</title>
+<meta property="og:title" content="Rowan Vale - Harbourlight | LinkedIn">
+<meta property="og:description" content="Systems engineer. · Experience: Harbourlight · Location: Hobart · 12 connections on LinkedIn. View Rowan Vale’s profile on LinkedIn">
+<meta property="og:image" content="https://media.licdn.com/dms/image/v2/ABC/photo">
+<h1>Rowan Vale</h1><div id="said"></div><img src="/self.png"><img src="http://localhost:{}/elsewhere.png">
+<script>document.getElementById('said').textContent = 'put there by a script'</script>"#,
+        listener.local_addr().unwrap().port()
+    ));
+    const HTML: &str = "text/html; charset=utf-8";
+    let page = {
+        let (hits, html) = (hits.clone(), html.clone());
+        move || {
+            let (hits, html) = (hits.clone(), html.clone());
+            async move {
+                hits.lock().unwrap().push(String::from("page"));
+                ([(axum::http::header::CONTENT_TYPE, HTML)], (*html).clone())
+            }
+        }
+    };
+    let picture = |name: &'static str| {
+        let hits = hits.clone();
+        move || {
+            let hits = hits.clone();
+            async move {
+                hits.lock().unwrap().push(name.to_string());
+                ([(axum::http::header::CONTENT_TYPE, "image/png")], vec![0u8; 4])
+            }
+        }
+    };
+    let own = picture("self.png");
+    let elsewhere = picture("elsewhere");
+    let app: axum::Router = axum::Router::new()
+        .route("/in/rowan-vale", get(page))
+        .route("/self.png", get(own))
+        .route("/elsewhere.png", get(elsewhere))
+        .route("/wall", get(|| async { axum::response::Redirect::to("/login") }))
+        .route("/login", get(|| async { ([(axum::http::header::CONTENT_TYPE, HTML)], String::from("<title>Sign Up | LinkedIn</title><h1>Join LinkedIn</h1>")) }));
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    (base, hits)
+}
+
+/// Working directories of this process's browser reads: there are none left
+/// once a read is over.
+fn browser_work_dirs() -> Vec<String> {
+    let mine = format!("nexus-browser-{}-", std::process::id());
+    std::env::temp_dir()
+        .read_dir()
+        .map(|rd| rd.filter_map(Result::ok).map(|e| e.file_name().to_string_lossy().into_owned()).filter(|n| n.starts_with(&mine)).collect())
+        .unwrap_or_default()
+}
+
+/// A real Chrome reads the page as a visitor: what its script put there is
+/// read, what it tried to send to another host is refused, and a sign-in wall
+/// is known for what it is. Needs a Chrome on this machine — skipped where
+/// there is none.
+#[tokio::test]
+async fn t39_the_browser_reader_reads_a_page_as_a_visitor() {
+    use nexus_server::connectors::browser::{self, BrowserCfg, Mode};
+    let (base, hits) = spawn_stub_profile().await;
+    let mut cfg = BrowserCfg::for_test("127.0.0.1");
+    cfg.mode = Mode::Headless;
+    if cfg.binary().is_none() {
+        eprintln!("skipped: no Chrome or Chromium on this machine");
+        return;
+    }
+    assert!(cfg.network(&format!("{base}/in/rowan-vale")).is_some());
+
+    let page = browser::read(&cfg, &format!("{base}/in/rowan-vale")).await.unwrap();
+    assert_eq!(page.status, 200, "{}", page.title.clone().unwrap_or_default());
+    assert_eq!(page.title.as_deref(), Some("Rowan Vale - Harbourlight | LinkedIn"));
+    assert!(page.text.contains("put there by a script"), "rendered, not just fetched: {}", page.text);
+    assert!(page.text.contains("Rowan Vale"), "{}", page.text);
+    assert_eq!(page.image.as_deref(), Some("https://media.licdn.com/dms/image/v2/ABC/photo"), "the picture is named, not fetched");
+    assert!(!page.windowed, "asked for headless");
+    let got = hits.lock().unwrap().clone();
+    assert!(got.contains(&String::from("page")) && got.contains(&String::from("self.png")), "the page and its own picture load: {got:?}");
+    assert!(!got.contains(&String::from("elsewhere")), "nothing on another host is asked for: {got:?}");
+    assert!(page.blocked >= 1, "the ask for another host was refused: {}", page.blocked);
+    let f = browser::facts("linkedin.com", &page.url, &page.html);
+    assert_eq!((f.name.clone(), f.headline.clone(), f.location.clone(), f.company.clone()), (Some(String::from("Rowan Vale")), Some(String::from("Harbourlight")), Some(String::from("Hobart")), Some(String::from("Harbourlight"))));
+    assert_eq!(f.photo.as_deref(), Some("https://media.licdn.com/dms/image/v2/ABC/photo"));
+
+    let wall = browser::read(&cfg, &format!("{base}/wall")).await;
+    assert!(matches!(&wall, Err(browser::BrowserError::Refused(why)) if why.contains("sign-in wall")), "{wall:?}");
+
+    let outside = browser::read(&cfg, "http://127.0.0.1:1/not-a-listed-network").await;
+    assert!(matches!(outside, Err(browser::BrowserError::Refused(_))), "only a listed network: {outside:?}");
+    let dead = browser::read(&cfg, "http://127.0.0.1:1/in/nobody").await;
+    assert!(matches!(dead, Err(browser::BrowserError::Refused(_))), "a page that does not open is said so: {dead:?}");
+
+    assert!(browser_work_dirs().is_empty(), "the read cleans up after itself: {:?}", browser_work_dirs());
+}
+
+/// The model's page tool falls back to the browser where only a browser is
+/// let in, and tells the model so.
+#[tokio::test]
+async fn t40_the_page_tool_reads_through_the_browser_where_only_one_is_let_in() {
+    if nexus_server::connectors::browser::BrowserCfg::for_test("127.0.0.1").binary().is_none() {
+        eprintln!("skipped: no Chrome or Chromium on this machine");
+        return;
+    }
+    std::env::set_var("NEXUS_BROWSER_ALLOW_LOOPBACK", "1");
+    let (stub, hits) = spawn_stub_profile().await;
+    let first = format!(r#"{{"reason":"read the profile","actions":[{{"tool":"read_page","args":{{"url":"{stub}/in/rowan-vale"}}}}]}}"#);
+    let (glm, model) = spawn_mock_glm(&[&first, r###"{"reason":"done","done":true,"summary":"## Notes\n\nRead."}"###]).await;
+    let mut cfg = test_config(&tempdir());
+    cfg.connectors.glm_api_key = Some("test-key".into());
+    cfg.connectors.glm_api_base = glm;
+    cfg.connectors.browser = Some("auto".into());
+    cfg.connectors.browser_networks = vec!["127.0.0.1".into()];
+    std::env::set_var("NEXUS_BROWSER_MODE", "headless");
+    let base = spawn_app(cfg).await;
+    let (id, pid) = person_case(&base).await;
+    // the subject's profile, on file: the page the model is about to read
+    let h = api(&base, "POST", &format!("/api/cases/{id}/entities"), Some(json!({"etype": "username", "label": "rowan-vale", "data": {"origin": "provided"}}))).await;
+    let p = api(&base, "POST", &format!("/api/cases/{id}/entities"), Some(json!({"etype": "social_profile", "label": "rowan-vale @ linkedin.com", "data": {
+        "platform": "linkedin.com", "host": "linkedin.com", "url": format!("{stub}/in/rowan-vale"), "username": "rowan-vale", "source": "intake",
+    }}))).await;
+    let (h, p) = (h["entity"]["id"].as_str().unwrap().to_string(), p["entity"]["id"].as_str().unwrap().to_string());
+    for (src, dst, rel) in [(&pid, &h, "uses"), (&h, &p, "has_profile")] {
+        api(&base, "POST", "/api/relations", Some(json!({"case_id": id, "src": src, "dst": dst, "rel": rel, "confidence": 0.9, "source": "intake"}))).await;
+    }
+    let t = api(&base, "POST", &format!("/api/cases/{id}/tasks"), Some(json!({
+        "kind": "agent_investigate", "target": pid, "params": {"seed_names": false, "tools": ["read_page"]}
+    })))
+    .await;
+    let done = wait_task(&base, t["task"]["id"].as_str().unwrap()).await;
+    assert_eq!(done["status"], "done", "{done}");
+    let logs = log_lines(&done);
+    assert!(logs.iter().any(|l| l.contains("read by a browser") && l.contains("request(s) to other hosts refused")), "{logs:?}");
+    assert!(!hits.lock().unwrap().contains(&String::from("elsewhere")));
+    let requests = model.lock().unwrap().requests.clone();
+    assert!(requests.len() >= 2 && user_message(&requests[1]).contains("read by a browser"), "the model is told how the page was read: {}", user_message(&requests[1]));
+    // the picture the profile names is the subject's: on file as their photo, joined to them
+    let g = api(&base, "GET", &format!("/api/cases/{id}/graph"), None).await;
+    let photo = g["nodes"].as_array().unwrap().iter().find(|n| n["etype"] == "image").cloned();
+    assert_eq!(photo.as_ref().and_then(|n| n["label"].as_str()), Some("https://media.licdn.com/dms/image/v2/ABC/photo"), "the profile's picture is filed: {g}");
+    assert!(
+        g["edges"].as_array().unwrap().iter().any(|e| e["src"] == pid && e["dst"] == photo.clone().unwrap()["id"] && e["rel"] == "uses"),
+        "joined to the person: {g}"
+    );
+}
+
+/// A profile's address typed in among the usernames is the handle and its
+/// profile: both filed and joined to the person, ready to be read. Anything
+/// else that looks like an address is left alone.
+#[tokio::test]
+async fn t41_a_profile_address_given_at_intake_is_the_handle_and_its_profile() {
+    let dir = tempdir();
+    let base = spawn_app(test_config(&dir)).await;
+    let r = api(&base, "POST", "/api/intake", Some(json!({"case_name": "given", "subject": {
+        "name": "Rowan Vale",
+        "usernames": [
+            "https://au.linkedin.com/in/rowan-vale",
+            "@harbourrowan",
+            "https://au.linkedin.com/company/harbourlight/",
+            "https://en.wikipedia.org/wiki/Rowan_Vale",
+        ],
+    }})))
+    .await;
+    let (case, person) = (r["case"]["id"].as_str().unwrap().to_string(), r["person"]["id"].as_str().unwrap().to_string());
+    let g = api(&base, "GET", &format!("/api/cases/{case}/graph"), None).await;
+    let nodes = g["nodes"].as_array().unwrap().clone();
+    let node = |etype: &str, label: &str| nodes.iter().find(|n| n["etype"] == etype && n["label"] == label);
+    let handle = node("username", "rowan-vale").expect("the handle out of the address");
+    assert_eq!(handle["data"]["origin"], "provided", "typed in: the analyst's word");
+    let profile = node("social_profile", "rowan-vale @ linkedin.com").expect("its profile");
+    assert_eq!(profile["data"]["url"], "https://au.linkedin.com/in/rowan-vale");
+    assert_eq!(profile["data"]["platform"], "linkedin.com");
+    assert_eq!(profile["data"]["source"], "intake");
+    let (h, p) = (handle["id"].as_str().unwrap(), profile["id"].as_str().unwrap());
+    let edge = |src: &str, dst: &str, rel: &str| g["edges"].as_array().unwrap().iter().any(|e| e["src"] == src && e["dst"] == dst && e["rel"] == rel);
+    assert!(edge(&person, h, "uses") && edge(h, p, "has_profile"), "person → handle → profile: {g}");
+    // a handle as ever; a company page and an article are not profiles
+    assert!(node("username", "harbourrowan").is_some(), "{g}");
+    assert_eq!(nodes.iter().filter(|n| n["etype"] == "username").count(), 2, "{g}");
+    assert_eq!(nodes.iter().filter(|n| n["etype"] == "social_profile").count(), 1, "{g}");
+    assert!(!nodes.iter().any(|n| n["label"].as_str().is_some_and(|l| l.contains("harbourlight") || l.contains("wikipedia"))), "{g}");
 }
 
 #[tokio::test]

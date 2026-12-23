@@ -21,6 +21,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 use std::time::Instant;
 
+use crate::connectors::browser;
 use crate::connectors::glm::{self, Usage};
 use crate::connectors::hub;
 use crate::connectors::identity;
@@ -51,6 +52,10 @@ const ACTIONS_PER_TURN: usize = 3;
 const GUESSED_HANDLES: usize = 6;
 /// Full sweeps the model may ask for in one investigation.
 const FULL_ASKS: u32 = 2;
+/// Pages read by the browser: each is a visit, and LinkedIn lets a visitor in — not a crowd.
+const BROWSER_READS: u32 = 6;
+/// Photos of the subject's searched by the run itself.
+const PHOTO_SEARCHES: u32 = 2;
 /// A verdict counts as "about the subject" from this confidence up.
 const ABOUT_CONFIDENCE: f64 = 0.8;
 /// Model calls that may fail in a row before the run gives up.
@@ -85,7 +90,7 @@ fn tools_allowlist(params: &Value) -> Option<HashSet<String>> {
 /// Tool names with the argument shape the model is told about.
 const TOOLS: &[(&str, &str)] = &[
     ("web_search", "{\"query\": string, \"domain\": optional host} — search the web. A bare name finds namesakes: add an employer, a place, a topic, or a site."),
-    ("read_page", "{\"url\": string} — read a public page. Returns its text, the e-mails, phone numbers and accounts it publishes (reported, not filed as the subject's), and the other pages of its site it links to — follow those rather than guessing addresses. A page that refuses fetchers (a login-walled network, for instance) is answered with what the search engine has of it — a title and a short summary, no more."),
+    ("read_page", "{\"url\": string} — read a public page. Returns its text, the e-mails, phone numbers and accounts it publishes (reported, not filed as the subject's), and the other pages of its site it links to — follow those rather than guessing addresses. Where only a browser is let in (LinkedIn, Facebook), the page is read by one when the instance's browser reader is on: logged out, as a visitor. A page that refuses fetchers (a login-walled network, for instance) is answered with what the search engine has of it — a title and a short summary, no more."),
     ("search_name", "{\"name\": string} — search the profile platforms for a name; returns the handles that publish it."),
     ("sweep_handle", "{\"handle\": string, \"full\"?: true} — check a username across platforms. A handle the case already shows, or a plain spelling of the name. One swept with a light pass gets the full site list once identity vouches for it; \"full\": true asks for it when you have a reason identity has not caught (at most 2 per investigation)."),
     ("enrich_profile", "{\"handle\": string} — read the profiles behind a handle on file: name, avatar, website, employer, published e-mail, linked accounts. A handle with no profile has nothing to read."),
@@ -348,6 +353,9 @@ struct Ctx<'a> {
     guessed: usize,
     /// full sweeps the model has asked for
     full_asks: u32,
+    browser: browser::BrowserCfg,
+    browser_reads: u32,
+    photo_searches: u32,
     stale: u32,
     /// model calls that failed in a row
     failures: u32,
@@ -420,6 +428,9 @@ pub async fn run(
         names_searched: HashSet::new(),
         guessed: 0,
         full_asks: 0,
+        browser: browser::BrowserCfg::from(cfg),
+        browser_reads: 0,
+        photo_searches: 0,
         stale: 0,
         failures: 0,
     };
@@ -513,6 +524,7 @@ pub async fn run(
         }
     }
     tasks::correlate(state, rec, &person);
+    search_new_photos(&mut ctx).await;
 
     // the clock is the model's: the seed is code with its own timeouts, and a
     // slow scan must not starve the turns
@@ -619,6 +631,7 @@ pub async fn run(
         }
         // identity is re-scored by code after every turn
         tasks::correlate(state, rec, &person);
+        search_new_photos(&mut ctx).await;
         record_step(state, rec, &ctx, &turn, &spent, &model);
         // real answers that came back empty are findings, not dead ends
         ctx.stale = if fruitless == spent.len() { ctx.stale + 1 } else { 0 };
@@ -738,6 +751,32 @@ fn phones_of(g: &Graph, person_id: &str) -> Vec<Entity> {
         .filter(|n| n.etype.as_str() == "phone")
         .cloned()
         .collect()
+}
+
+/// A photo of the subject's that nobody has searched yet — given at intake,
+/// or on a profile identity has vouched for — is searched, so the exposure
+/// read can speak to it. It costs actions, as the model's own search would.
+async fn search_new_photos(ctx: &mut Ctx<'_>) {
+    let room = usize::try_from(PHOTO_SEARCHES.saturating_sub(ctx.photo_searches))
+        .unwrap_or(0)
+        .min(usize::try_from(ctx.budget.actions.saturating_sub(ctx.actions)).unwrap_or(0));
+    if room == 0 {
+        return;
+    }
+    for (shown, came_to) in tasks::search_new_photos(ctx.state, ctx.cfg, ctx.rec, &ctx.person.id, room).await {
+        ctx.photo_searches += 1;
+        ctx.actions += 1;
+        match came_to {
+            Ok(s) => {
+                log(ctx.rec, "info", &format!("  photo search {shown} → {s}"));
+                ctx.ledger.push_front(format!("photo search (the run's own) {shown} → {s}"));
+                if ctx.ledger.len() > 40 {
+                    ctx.ledger.pop_back();
+                }
+            }
+            Err(e) => log(ctx.rec, "warn", &format!("  photo search {shown}: {e}")),
+        }
+    }
 }
 
 /// What a run asked of one site, and the pages of it that the pages it read
@@ -925,6 +964,13 @@ fn subject_context(person: &Entity, g: &Graph) -> Option<String> {
 
 /// Did the host refuse the fetcher, rather than the page simply not being there?
 fn refused(why: &str) -> bool {
+    // what the browser reader met: a wall is a refusal, whatever status came with it
+    if ["sign-in wall", "security check", "puts a challenge", "answers HTTP", "sends a visitor"]
+        .iter()
+        .any(|m| why.contains(m))
+    {
+        return true;
+    }
     let Some(code) = why.split("HTTP ").nth(1).and_then(|r| r.trim().split(|c: char| !c.is_ascii_digit()).next()).and_then(|c| c.parse::<u16>().ok())
     else {
         return false; // unreachable, or not a public address: no answer from the host at all
@@ -940,6 +986,29 @@ fn same_page(link: &str, url: &str) -> bool {
         rest.strip_prefix("www.").unwrap_or(rest).trim_end_matches('/').to_ascii_lowercase()
     }
     bare(link) == bare(url)
+}
+
+/// Is the page one of the subject's profiles on file? The same network (the
+/// last two labels of its host — LinkedIn shows a profile from a country
+/// subdomain) and the same path.
+fn subject_profile(state: &Arc<AppState>, person: &Entity, url: &str) -> bool {
+    fn parts(u: &str) -> Option<(Vec<String>, String)> {
+        let u = reqwest::Url::parse(u).ok()?;
+        let host: Vec<String> = u.host_str()?.split('.').map(str::to_ascii_lowercase).collect();
+        Some((host, u.path().trim_end_matches('/').to_ascii_lowercase()))
+    }
+    let Some((host, path)) = parts(url) else { return false };
+    if path.is_empty() {
+        return false;
+    }
+    let Ok(g) = load(state, &person.case_id) else { return false };
+    identity::handles_of(&g, &person.id).iter().any(|h| {
+        identity::profiles_of(&g, &h.id).iter().any(|p| {
+            p.data.get("url").and_then(Value::as_str)
+                .and_then(parts)
+                .is_some_and(|(lh, lp)| lp == path && lh.len() >= 2 && host.len() >= 2 && lh[lh.len() - 2..] == host[host.len() - 2..])
+        })
+    })
 }
 
 /// The page would not be fetched. Where the host refused the fetcher (a
@@ -1030,9 +1099,37 @@ async fn tool_read_page(ctx: &mut Ctx<'_>, args: &Value) -> ToolOut {
         }
         None => {}
     }
+    let mut via = String::from("fetch");
+    let mut seen: Option<browser::Page> = None;
     let (final_url, html) = match website::fetch(url).await {
         Ok(x) => x,
-        Err(e) => return refused_page(ctx, url, &e).await,
+        Err(e) => {
+            // LinkedIn and Facebook let in a browser and nothing else: with
+            // the reader on, the page is read by one — logged out, as a visitor
+            if !ctx.browser.enabled || ctx.browser.network(url).is_none() || ctx.browser_reads >= BROWSER_READS {
+                return refused_page(ctx, url, &e).await;
+            }
+            ctx.browser_reads += 1;
+            let read = browser::read(&ctx.browser, url).await;
+            match read {
+                Ok(page) => {
+                    via = String::from("browser");
+                    seen = Some(page);
+                    let page = seen.as_ref().expect("put there a line above");
+                    (page.url.clone(), page.html.clone())
+                }
+                // the network showed a visitor a wall: that is the answer
+                Err(browser::BrowserError::Refused(why)) => return refused_page(ctx, url, &why).await,
+                // nobody refused: the reader keeps to its pace, so this page is
+                // simply not read yet — nothing is spent on it, and it may be asked for again
+                Err(browser::BrowserError::Later(why)) => {
+                    log(ctx.rec, "info", &format!("  {url}: {why}"));
+                    return ToolOut::failed(format!("not read yet — {why}; it can be asked for again later in this run"));
+                }
+                // the reader could not run: the fetcher's own answer stands
+                Err(_) => return refused_page(ctx, url, &e).await,
+            }
+        }
     };
     // an address is not a new page: one that lands on a page this run already has is answered from memory
     if final_url != url {
@@ -1041,7 +1138,29 @@ async fn tool_read_page(ctx: &mut Ctx<'_>, args: &Value) -> ToolOut {
         }
     }
     let facts = website::parse(&final_url, &html);
-    let text = html_to_text(&html, 6000);
+    // a browser gives the page as rendered: that is what a visitor reads
+    let text = match &seen {
+        Some(page) if !page.text.trim().is_empty() => cut(&page.text, 6000),
+        _ => html_to_text(&html, 6000),
+    };
+    let photo = seen.as_ref().and_then(|p| p.image.clone());
+    // the page's picture is the subject's when the page is: a result graded as
+    // about them, or a profile of theirs given or found
+    if let Some(photo) = photo.as_deref() {
+        let mine = about_subject(&ctx.state.store, &ctx.person.id).iter().any(|(_, u)| same_page(u, &final_url))
+            || subject_profile(ctx.state, &ctx.person, &final_url);
+        if mine {
+            let _ = tasks::ensure_identifier(
+                ctx.state,
+                &ctx.rec.case_id,
+                &ctx.person,
+                nexus_core::EType::Image,
+                photo,
+                "linked",
+                json!({"url": photo, "from_page": final_url, "source": "browser"}),
+            );
+        }
+    }
     let title = facts.title.clone().unwrap_or_else(|| host_of(&final_url));
     // the page itself is evidence; what it publishes is reported to the
     // model and filed only if a profile of the subject lists the site
@@ -1055,7 +1174,7 @@ async fn tool_read_page(ctx: &mut Ctx<'_>, args: &Value) -> ToolOut {
         Some(&final_url),
         &cut(&text, 300),
         json!({
-            "source": "read_page", "requested": url,
+            "source": "read_page", "requested": url, "via": via, "photo": photo,
             "author": facts.author, "description": facts.description,
             "emails": facts.emails, "phones": facts.phones,
             "socials": facts.socials.iter().map(|(p, h, _)| json!({"platform": p, "handle": h})).collect::<Vec<_>>(),
@@ -1071,6 +1190,7 @@ async fn tool_read_page(ctx: &mut Ctx<'_>, args: &Value) -> ToolOut {
         "socials": facts.socials.iter().map(|(p, h, _)| json!({"platform": p, "handle": h})).collect::<Vec<_>>(),
         "text": text,
         "pages": pages_json(&facts.links),
+        "via": via, "photo": photo,
         "note": "addresses and accounts found on the page are its claims; they are not filed as the subject's unless a profile of theirs lists this site",
     });
     let mut note = format!(
@@ -1083,6 +1203,13 @@ async fn tool_read_page(ctx: &mut Ctx<'_>, args: &Value) -> ToolOut {
     );
     if !facts.links.is_empty() {
         note.push_str(&format!(", {} page(s) of this site linked", facts.links.len()));
+    }
+    if let Some(page) = &seen {
+        note.push_str(&format!(
+            " — read by a browser{}, {} request(s) to other hosts refused",
+            if page.windowed { " in a window" } else { "" },
+            page.blocked
+        ));
     }
     // remembered under the address asked for and the one it landed on
     ctx.read.insert(url.to_string(), Page::Read { title: title.clone(), text: text.clone(), pages: facts.links.clone() });
@@ -1530,11 +1657,19 @@ fn state_view(store: &Store, ctx: &Ctx<'_>, g: &Graph) -> String {
                 ));
             }
         }
-        let images: Vec<&Entity> = all.iter().filter(|e| e.etype.as_str() == "image").take(4).collect();
+        let images: Vec<&Entity> = all
+            .iter()
+            .filter(|e| e.etype.as_str() == "image" && identity::joined_by_use(g, &p.id, &e.id))
+            .take(4)
+            .collect();
         if !images.is_empty() {
-            lines.push(String::from("Images on file:"));
+            lines.push(String::from("Images on file (the subject's own):"));
             for i in images {
-                lines.push(format!("  {}", i.data.get("url").and_then(Value::as_str).unwrap_or(&i.label)));
+                lines.push(format!(
+                    "  {}{}",
+                    i.data.get("url").and_then(Value::as_str).unwrap_or(&i.label),
+                    if i.data.get("scanned_at").is_some() { " — searched" } else { " — not searched yet" }
+                ));
             }
         }
     }

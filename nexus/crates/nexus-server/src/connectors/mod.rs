@@ -3,6 +3,7 @@
 pub mod archon;
 pub mod exposure;
 pub mod breaches;
+pub mod browser;
 pub mod enrich;
 pub mod flowsint;
 pub mod glm;

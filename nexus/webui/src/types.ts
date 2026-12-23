@@ -27,7 +27,7 @@ export const EVIDENCE_KINDS: readonly string[] = [
   'flowsint_enricher', 'openplanter_finding', 'manual',
 ];
 
-export type ConnectorName = 'hub' | 'flowsint' | 'openplanter' | 'archon' | 'laya' | 'llm';
+export type ConnectorName = 'hub' | 'flowsint' | 'openplanter' | 'archon' | 'laya' | 'jev' | 'llm' | 'browser';
 export type ConnectorState = 'up' | 'down' | 'unset';
 export type TaskStatus = 'queued' | 'running' | 'done' | 'error';
 
@@ -180,6 +180,7 @@ export interface NexusSettings {
   laya_url: string;
   jev_url: string;
   jev_api_key: string;
+  browser: string;
 }
 
 export interface BusEvent {

@@ -35,6 +35,17 @@ name and identifiers, a digest of what has been found, the model's own search
 queries, and excerpts of the pages it chooses to read; web searches go through
 the same provider; when a page refuses to be read, its address is sent to
 the search provider to recover the summary the search engine holds of it.
+Where the operator has switched on the **browser reader** (off by default), a
+LinkedIn or Facebook page that turns the plain reader away is instead opened
+by a Chrome started on the operator's own server — logged out, as any
+visitor, reading only what a visitor sees, and stopping at a sign-in wall or a
+security check rather than getting past one. Those networks then see the
+server's own address and an ordinary Chrome. Inside the page every request to
+any other host is refused, so the page's own trackers and challenge scripts
+send nothing anywhere. What a profile states about its owner is kept in the
+case; the address of the profile's picture is kept too, and — once the
+profile is shown to be the subject's — goes to the reverse-image search, as
+any photo on file does.
 Where a calibrated-decision key (Jev, TypeSafe AI) is
 configured, each search result's title and summary are sent to it for one
 yes/no — is this about the subject? — with a line of context already on file

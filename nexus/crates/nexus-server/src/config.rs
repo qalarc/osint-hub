@@ -45,6 +45,13 @@ pub struct ConnectorCfg {
     /// Web search — Z.AI's search MCP, on the same key as the model.
     #[serde(default)]
     pub websearch_url: String,
+    /// A real browser for pages that answer only one (LinkedIn, Facebook):
+    /// None = off; "auto" = a Chrome or Chromium found on this machine; else its path.
+    #[serde(default)]
+    pub browser: Option<String>,
+    /// Further networks the browser may be pointed at, by registrable suffix.
+    #[serde(default)]
+    pub browser_networks: Vec<String>,
 }
 
 fn default_true() -> bool {
@@ -87,6 +94,10 @@ impl ConnectorCfg {
             agent_model: env_opt("NEXUS_AGENT_MODEL").unwrap_or_default(),
             agent_effort: env_or("NEXUS_AGENT_EFFORT", "medium"),
             websearch_url: env_or("ZAI_WEBSEARCH_URL", "https://api.z.ai/api/mcp/web_search_prime/mcp"),
+            browser: env_opt("NEXUS_BROWSER"),
+            browser_networks: env_opt("NEXUS_BROWSER_NETWORKS")
+                .map(|v| v.split(',').map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect())
+                .unwrap_or_default(),
         }
     }
 
@@ -111,6 +122,8 @@ impl ConnectorCfg {
             "agent_effort": self.agent_effort,
             "glm_allow_local": self.glm_allow_local,
             "websearch_url": self.websearch_url,
+            "browser": self.browser,
+            "browser_networks": self.browser_networks,
             "hibp_api_key": self.hibp_api_key.is_some(),
         })
     }
@@ -126,6 +139,7 @@ const OVERLAY_FIELDS: &[&str] = &[
     "laya_url",
     "jev_url",
     "jev_api_key",
+    "browser",
 ];
 
 #[derive(Debug, Clone)]
@@ -229,6 +243,9 @@ fn apply_overlay(cfg: &mut ConnectorCfg, overlay: &serde_json::Value) {
     }
     if let Some(v) = opt_str_field(map, "jev_api_key") {
         cfg.jev_api_key = v;
+    }
+    if let Some(v) = opt_str_field(map, "browser") {
+        cfg.browser = v;
     }
 }
 

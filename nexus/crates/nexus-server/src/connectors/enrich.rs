@@ -39,6 +39,7 @@ pub fn priority(platform: &str) -> u8 {
     match platform {
         "github.com" => 3,
         "gitlab.com" | "codeberg.org" | "keybase.io" => 2,
+        "linkedin.com" | "facebook.com" => 2,
         _ if supports(platform) => 1,
         _ => 0,
     }
@@ -59,6 +60,12 @@ pub fn supports(platform: &str) -> bool {
             | "bsky.app"
             | "codeberg.org"
     )
+}
+
+/// Platforms with no profile API: the browser reader reads them instead,
+/// as a visitor, when it is on.
+pub fn read_by_browser(platform: &str) -> bool {
+    matches!(platform, "linkedin.com" | "facebook.com")
 }
 
 fn urlenc(s: &str) -> String {
@@ -240,6 +247,24 @@ fn clean_display(raw: &str, handle: &str) -> Option<String> {
 
 /// Fetch the public profile of `handle` on `platform` (a reg_domain host).
 pub async fn profile(http: &reqwest::Client, platform: &str, handle: &str) -> Result<Enriched, String> {
+    profile_with(http, platform, handle, None, None).await
+}
+
+/// As `profile`, and with what the browser reader adds: LinkedIn and Facebook
+/// state a profile to a visitor, in the page's own metadata.
+pub async fn profile_with(
+    http: &reqwest::Client,
+    platform: &str,
+    handle: &str,
+    url: Option<&str>,
+    browser: Option<&crate::connectors::browser::BrowserCfg>,
+) -> Result<Enriched, String> {
+    if read_by_browser(platform) {
+        let (Some(browser), true) = (browser, browser.is_some_and(|b| b.enabled)) else {
+            return Err(String::from("no profile API: it takes the browser reader, which is off"));
+        };
+        return via_browser(browser, platform, handle, url).await;
+    }
     let h = urlenc(handle);
     match platform {
         "github.com" => {
@@ -433,6 +458,33 @@ pub async fn profile(http: &reqwest::Client, platform: &str, handle: &str) -> Re
 /// name written next to it. Commits whose author has no GitHub account are
 /// skipped. `total_count` is not read: unqualified it is an estimate in the
 /// hundreds of millions whatever the address.
+async fn via_browser(
+    browser: &crate::connectors::browser::BrowserCfg,
+    platform: &str,
+    handle: &str,
+    url: Option<&str>,
+) -> Result<Enriched, String> {
+    let path = if platform == "linkedin.com" { "/in/" } else { "/" };
+    let url = url
+        .filter(|u| u.starts_with("https://"))
+        .map(str::to_string)
+        .unwrap_or_else(|| format!("https://www.{platform}{path}{handle}"));
+    let page = crate::connectors::browser::read(browser, &url).await.map_err(|e| e.to_string())?;
+    let f = crate::connectors::browser::facts(platform, &page.url, &page.html);
+    Ok(Enriched {
+        platform: platform.into(),
+        handle: handle.into(),
+        url: page.url,
+        display_name: f.name,
+        avatar: f.photo,
+        bio: f.about.or(f.headline),
+        location: f.location,
+        company: f.company,
+        is_org: f.is_org,
+        ..Default::default()
+    })
+}
+
 pub async fn commit_authors(http: &reqwest::Client, email: &str) -> Result<Vec<(String, Option<String>)>, String> {
     let url = format!("https://api.github.com/search/commits?q=author-email:{}&per_page=30", urlenc(email));
     let v = get_json(http, &url).await?;
