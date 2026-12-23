@@ -367,7 +367,8 @@ body::after {
 .chip-etype { color: var(--text); text-transform: uppercase; }
 .chip-filter { cursor: pointer; }
 .chip-filter:hover { border-color: var(--accent-dim); color: var(--text); }
-.chip-filter.off { opacity: 0.35; text-decoration: line-through; }
+/* off: still readable — the strike-through says it is off, the dim only agrees */
+.chip-filter.off { opacity: 0.5; text-decoration: line-through; }
 .chip-node { cursor: pointer; }
 .chip-node:hover { border-color: var(--accent-dim); color: var(--text-bright); }
 
