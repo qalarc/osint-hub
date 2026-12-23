@@ -1244,7 +1244,7 @@ async fn t29_a_phone_number_is_checked_once() {
     let dir = tempdir();
     let (hub, scans) = spawn_recording_hub(true).await;
     let (glm, model) = spawn_mock_glm(&[
-        r#"{"reason":"check the number","actions":[{"tool":"phone_facts","args":{"phone":"+61425228338"}}]}"#,
+        r#"{"reason":"check the number","actions":[{"tool":"phone_facts","args":{"phone":"+61400000001"}}]}"#,
         r###"{"reason":"done","done":true,"summary":"## Notes\n\nThe number says Vodafone."}"###,
     ])
     .await;
@@ -1253,7 +1253,7 @@ async fn t29_a_phone_number_is_checked_once() {
     cfg.connectors.glm_api_key = Some("test-key".into());
     cfg.connectors.glm_api_base = glm;
     let base = spawn_app(cfg).await;
-    let r = api(&base, "POST", "/api/intake", Some(json!({"case_name": "phone", "subject": {"name": "Alexei Brown", "phones": ["+61425228338"]}}))).await;
+    let r = api(&base, "POST", "/api/intake", Some(json!({"case_name": "phone", "subject": {"name": "Alexei Brown", "phones": ["+61400000001"]}}))).await;
     let (id, pid) = (r["case"]["id"].as_str().unwrap().to_string(), r["person"]["id"].as_str().unwrap().to_string());
     let phone = r["entities"].as_array().unwrap().iter().find(|e| e["etype"] == "phone").unwrap()["id"].as_str().unwrap().to_string();
     let t = api(&base, "POST", &format!("/api/cases/{id}/tasks"), Some(json!({
@@ -1272,7 +1272,7 @@ async fn t29_a_phone_number_is_checked_once() {
     assert_eq!(entity["entity"]["data"]["Carrier"], "Vodafone");
     let requests = model.lock().unwrap().requests.clone();
     assert!(
-        user_message(&requests[1]).contains("+61425228338 — type unknown; checked"),
+        user_message(&requests[1]).contains("+61400000001 — type unknown; checked"),
         "the model is told it was checked: {}",
         user_message(&requests[1])
     );
@@ -1884,7 +1884,7 @@ async fn t37_an_address_typed_in_at_intake_is_the_subjects_and_stays_so() {
     cfg.connectors.glm_api_base = glm;
     let base = spawn_app(cfg).await;
     let r = api(&base, "POST", "/api/intake", Some(json!({"case_name": "intake", "subject": {
-        "name": "Alexei Brown", "emails": ["team@qalarc.com"], "phones": ["+61425228338"]
+        "name": "Alexei Brown", "emails": ["team@qalarc.com"], "phones": ["+61400000001"]
     }})))
     .await;
     let (id, pid) = (r["case"]["id"].as_str().unwrap().to_string(), r["person"]["id"].as_str().unwrap().to_string());

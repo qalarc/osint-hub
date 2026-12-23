@@ -51,7 +51,7 @@ class PhoneFacts(unittest.TestCase):
 
     def test_a_number_it_cannot_read_is_an_error_not_a_result(self):
         with self.assertRaises(ValueError):
-            tools.phone_facts("0425 228 338", {})  # no country code
+            tools.phone_facts("0400 000 000", {})  # no country code
         facts = facts_of("+612999")
         self.assertTrue(facts["Valid"].startswith("no"))
         self.assertNotIn("Timezone", facts)

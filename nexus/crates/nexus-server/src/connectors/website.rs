@@ -340,7 +340,7 @@ mod tests {
 <a href="https://www.flickr.com/photos/other/">pics</a>
 <a href="/about" rel="me">about me</a>
 <a href="https://qalarc.ai/blog/post" itemprop="sameAs">post</a>
-<a href="tel:+61 425 228 338">call</a>
+<a href="tel:+61 400 000 001">call</a>
 <a href="https://www.linkedin.com/in/alexei-brown/">work</a>
 <p class="p-name">Alexei  Brown</p>
 <p>Built in 2024. Phone +61 2 9255 1234, fax +1-800 (555) 0199.</p>
@@ -353,7 +353,7 @@ mod tests {
         assert_eq!(f.author.as_deref(), Some("Alexei Brown"));
         assert_eq!(f.description.as_deref(), Some("Software, maps and radios."));
         assert_eq!(f.emails, ["alexei@qalarc.ai", "hello@qalarc.ai"], "lower-cased; placeholders and image names dropped");
-        assert_eq!(f.phones, ["+61425228338", "+61292551234", "+18005550199"]);
+        assert_eq!(f.phones, ["+61400000001", "+61292551234", "+18005550199"]);
         let by = |p: &str| f.socials.iter().find(|(x, _, _)| x == p).map(|(_, h, me)| (h.clone(), *me));
         assert_eq!(by("github.com"), Some(("qalarc".into(), true)));
         assert_eq!(by("x.com"), Some(("qalarc".into(), false)), "a plain link is not a claim");

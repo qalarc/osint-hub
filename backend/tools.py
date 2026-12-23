@@ -100,7 +100,7 @@ def parse_plus_line(line: str, require_url: bool = True) -> Optional[dict]:
 #     Social media:            <- subsection headers end with ':' (skipped)
 #     URL: https://...         <- Google-dork pivots -> info items
 #   Results for local
-#     Raw local: 0425228338    <- key: value pairs -> info items
+#     Raw local: 0400000000    <- key: value pairs -> info items
 #     Country: AU
 PIG_INFO_KEYS = {
     "raw local",

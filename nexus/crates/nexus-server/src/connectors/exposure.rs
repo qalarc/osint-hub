@@ -1277,7 +1277,7 @@ mod tests {
         rel(&store, &case, &h, &gl, "has_profile");
         let site = ent(&store, &case, EType::Website, "qalarc.ai", json!({"host": "qalarc.ai", "url": "https://qalarc.ai/", "title": "Alexei Brown", "names_subject": true}));
         rel(&store, &case, &gh, &site, "mentions");
-        let phone = ent(&store, &case, EType::Phone, "+61425228338", json!({"origin": "linked"}));
+        let phone = ent(&store, &case, EType::Phone, "+61400000001", json!({"origin": "linked"}));
         rel(&store, &case, &p, &phone, "uses");
         rel(&store, &case, &site, &mail, "mentions");
         rel(&store, &case, &site, &phone, "mentions");
@@ -1318,7 +1318,7 @@ mod tests {
         let md = markdown(&r);
         assert!(md.starts_with("# Exposure assessment — Alexei Brown"), "{md}");
         assert!(md.contains("### [CRITICAL] From the name alone, the chain reaches a phone number"));
-        assert!(md.contains("Alexei Brown → qalarc on github.com → qalarc.ai → alexei@qalarc.ai → +61425228338"));
+        assert!(md.contains("Alexei Brown → qalarc on github.com → qalarc.ai → alexei@qalarc.ai → +61400000001"));
     }
 
     /// A reverse-image search lists pages with this image or ones like it. Only
