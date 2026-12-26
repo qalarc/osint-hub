@@ -231,6 +231,10 @@ body::after {
   border-right: 1px solid var(--hairline);
   overflow-y: auto;
 }
+/* the rail scrolls when it is short; its panels are never squashed (six
+   cases and a 900 px window cut the last connector row and half of the
+   add-entity form — measured 2026-12-27) */
+.rail-left > .panel { flex-shrink: 0; }
 .rail-right {
   width: var(--inspector-w);
   border-left: 1px solid var(--hairline);
