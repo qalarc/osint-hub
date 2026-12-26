@@ -201,7 +201,7 @@ export const SAVED_VIEWS: Array<[SavedView, string]> = [
   ['noisy', 'noisy suspects'],
 ];
 
-function layoutOpts(name: LayoutName): cytoscape.LayoutOptions {
+function layoutOpts(name: LayoutName, nodes = 0): cytoscape.LayoutOptions {
   if (name === 'grid') {
     return { name: 'grid', fit: true, padding: 48, animate: true, animationDuration: 300 } as cytoscape.LayoutOptions;
   }
@@ -216,7 +216,11 @@ function layoutOpts(name: LayoutName): cytoscape.LayoutOptions {
     animationDuration: 450,
     padding: 48,
     nodeRepulsion: 7000,
-    idealEdgeLength: () => 90,
+    // a small graph is read up close — the fit zooms in on it, and there the
+    // labels are wider than the space between the nodes: "qalarc @ youtube.com"
+    // ran over "qalarc @ t.me" in a four-node case (seen 2026-12-27). Longer
+    // edges give the labels their room.
+    idealEdgeLength: () => (nodes > 0 && nodes <= 16 ? 150 : 90),
   } as unknown as cytoscape.LayoutOptions;
 }
 
@@ -518,7 +522,7 @@ export class GraphView {
     if (name) this.layoutName = name;
     if (this.cy.nodes().length === 0) return;
     this.applyFilters();
-    const l = this.cy.layout(layoutOpts(this.layoutName));
+    const l = this.cy.layout(layoutOpts(this.layoutName, this.cy.nodes().length));
     l.one('layoutstop', () => {
       this.cy.fit(undefined, 48);
     });
