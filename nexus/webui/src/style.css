@@ -292,6 +292,8 @@ body::after {
 .state-up { color: var(--green); }
 .state-down { color: var(--red); }
 .state-unset { color: var(--faint); }
+.state-refused { color: var(--red); }
+.state-checking { color: var(--muted); font-style: italic; }
 
 .minitasks { max-height: 130px; overflow-y: auto; }
 .minitask {

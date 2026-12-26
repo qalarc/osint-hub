@@ -33,6 +33,20 @@ const CACHE_TTL = 60_000;
 
 interface CacheEntry<T> { at: number; v: T }
 
+/** What a state means for a service, in a person's words (the row's tooltip). */
+const WHAT_A_STATE_MEANS: Record<string, Record<string, string>> = {
+  jev: {
+    up: 'the key works',
+    refused: 'the service answered and refused this instance\u2019s key \u2014 the key on this instance is wrong or expired, not the service',
+    down: 'not answering',
+  },
+  laya: {
+    checking: 'still answering \u2014 a local model can take seconds to load',
+    down: 'did not answer in time or refused the request',
+  },
+  hub: { down: 'the scanner backend is not answering' },
+};
+
 export class Rail {
   readonly el: HTMLElement;
   private casesList: HTMLElement;
@@ -87,7 +101,7 @@ export class Rail {
           h('span', { class: 'panel-label' }, 'connectors'),
           h('button', {
             class: 'btn btn-ghost btn-sm', type: 'button', title: 'refresh health',
-            onclick: () => void this.refreshHealth(),
+            onclick: () => { this.healthPolls = 0; void this.refreshHealth(true); },
           }, '↻'),
         ),
         this.healthList,
@@ -448,10 +462,15 @@ export class Rail {
     );
   }
 
-  async refreshHealth(): Promise<void> {
+  private healthPolls = 0;
+  private healthTimer: number | null = null;
+
+  /** `fresh` asks every connector again (the ↻ button); otherwise the server
+   * gives the states it keeps and asks again only when they are stale. */
+  async refreshHealth(fresh = false): Promise<void> {
     let health: Health;
     try {
-      health = await api.health();
+      health = await api.health(fresh);
     } catch {
       this.renderHealth(null);
       return;
@@ -466,16 +485,29 @@ export class Rail {
       ? Object.entries(health.connectors)
       : ['hub', 'flowsint', 'openplanter', 'archon', 'laya'].map((k) => [k, 'down']);
     for (const [name, state] of connectors) {
-      const cls = state === 'up' ? 'dot-up' : state === 'down' ? 'dot-down' : 'dot-off';
+      const cls = state === 'up' ? 'dot-up' : (state === 'down' || state === 'refused') ? 'dot-down' : 'dot-off';
+      const said = WHAT_A_STATE_MEANS[name]?.[state];
       this.healthList.append(
         h('div', {
-          class: 'health-row', title: `${name}: ${state}`,
+          class: 'health-row', title: said ? `${name}: ${said}` : `${name}: ${state}`,
         },
           h('span', { class: `dot ${cls}` }),
           h('span', { class: 'health-name' }, name),
           h('span', { class: `health-state state-${state}` }, state),
         ),
       );
+    }
+    // a connector is still being asked (one that was cold takes seconds): look
+    // again shortly, a bounded number of times
+    if (health?.probing && this.healthPolls < 8) {
+      if (this.healthTimer !== null) window.clearTimeout(this.healthTimer);
+      this.healthTimer = window.setTimeout(() => {
+        this.healthTimer = null;
+        this.healthPolls += 1;
+        void this.refreshHealth();
+      }, 1500);
+    } else if (!health?.probing) {
+      this.healthPolls = 0;
     }
   }
 

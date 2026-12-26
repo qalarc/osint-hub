@@ -28,7 +28,9 @@ export const EVIDENCE_KINDS: readonly string[] = [
 ];
 
 export type ConnectorName = 'hub' | 'flowsint' | 'openplanter' | 'archon' | 'laya' | 'jev' | 'llm' | 'browser';
-export type ConnectorState = 'up' | 'down' | 'unset';
+/** `refused`: the service answered and would not have the key. `checking`:
+ *  not answered yet (a cold connector can take seconds). */
+export type ConnectorState = 'up' | 'down' | 'unset' | 'refused' | 'checking';
 export type TaskStatus = 'queued' | 'running' | 'done' | 'error';
 
 export interface FreeJson {
@@ -153,6 +155,9 @@ export interface Health {
   ok: boolean;
   version: string;
   connectors: Record<ConnectorName, ConnectorState>;
+  /** a connector is being asked; the states shown are the last learnt ones */
+  probing?: boolean;
+  probed_seconds_ago?: number | null;
 }
 
 export interface EntityDetail {

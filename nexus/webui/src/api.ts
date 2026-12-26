@@ -397,8 +397,9 @@ export interface IntakeResult {
 
 export const api = {
   // ---- health / admin -------------------------------------------------
-  health(): Promise<Health> {
-    return request<Health>('/health');
+  /** `fresh` asks every connector again instead of giving the kept states. */
+  health(fresh = false): Promise<Health> {
+    return request<Health>(fresh ? '/health?fresh=1' : '/health');
   },
   adminConfig(patch: Partial<NexusSettings>): Promise<Record<string, unknown>> {
     return request<Record<string, unknown>>('/admin/config', json('POST', patch));

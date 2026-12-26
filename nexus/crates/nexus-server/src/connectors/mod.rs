@@ -39,5 +39,6 @@ impl IngestCounts {
     }
 }
 
-/// Connector health for /api/health: up | down | unset.
+/// Connector health for /api/health: up | down | unset | refused (answered,
+/// would not have the key).
 pub type HealthMap = std::collections::BTreeMap<String, String>;

@@ -7,6 +7,7 @@
 pub mod agent;
 pub mod bus;
 pub mod config;
+pub mod health;
 pub mod connectors;
 pub mod coverage;
 pub mod monitors;
