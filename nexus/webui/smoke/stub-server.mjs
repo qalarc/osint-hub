@@ -68,6 +68,11 @@ const CASE = {
   id: CASE_ID, name: 'Smoke Case', slug: 'smoke-case', status: 'active',
   notes: 'stub case', tags: [], created_at: '2026-09-01T09:00:00Z', updated_at: '2026-09-20T09:00:00Z',
 };
+// months old, a long name: the list has to stay readable
+export const OLD_CASE = {
+  id: 'c-old', name: 'Rowan Vale — the long end of the case list', slug: 'rowan-vale', status: 'active',
+  notes: '', tags: [], created_at: '2026-09-01T09:00:00Z', updated_at: '2026-09-20T09:00:00Z',
+};
 
 // timeline: 4 real events (one new_hits) + 226 filler scans = 230
 const EVENTS = [
@@ -179,7 +184,7 @@ const server = http.createServer(async (req, res) => {
     return json(res, 200, { ok: true, llm: llmState });
   }
   if (p === '/api/health') return json(res, 200, { ok: true, version: 'stub-round6', connectors: { hub: 'up', flowsint: 'up', openplanter: 'up', archon: 'up', laya: 'up', jev: 'unset', llm: llmState, browser: 'unset' } });
-  if (p === '/api/cases' && req.method === 'GET') return json(res, 200, { cases: [CASE] });
+  if (p === '/api/cases' && req.method === 'GET') return json(res, 200, { cases: [CASE, OLD_CASE] });
   if (p === `/api/cases/${CASE_ID}`) return json(res, 200, { case: CASE, stats: { entities: NODES.length, relations: EDGES.length, evidence: 0, tasks: 0 } });
   if (p === `/api/cases/${CASE_ID}/graph`) return json(res, 200, GRAPH);
   if (p === `/api/cases/${CASE_ID}/timeline` && req.method === 'GET') return json(res, 200, { events: EVENTS });

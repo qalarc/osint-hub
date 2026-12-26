@@ -546,6 +546,17 @@ async function run() {
   }
   check('exposure: confirming an address queues its check (email_waterfall on it)', !!queued);
 
+  // ---------------------------------------------------------------- L. the case list stays readable
+  const oldRow = await evaljs(`(() => {
+    const r = [...document.querySelectorAll('.case-row')].find((x) => x.querySelector('.case-name')?.textContent.startsWith('Rowan Vale'));
+    if (!r) return null;
+    const n = r.querySelector('.case-name'), u = r.querySelector('.case-updated');
+    return { room: n.clientWidth, when: u.textContent, tip: u.title };
+  })()`);
+  check('case list: a months-old case keeps room for its name and says its day shortly',
+    !!oldRow && oldRow.room >= 90 && /^(19|20) Sep$/.test(oldRow.when) && /^\d{4}-\d{2}-\d{2} \d{2}:\d{2}$/.test(oldRow.tip),
+    JSON.stringify(oldRow));
+
   // ---------------------------------------------------------------- done
   check('no uncaught page exceptions during suite', pageErrors.length === 0, pageErrors.join(' | ').slice(-300));
 }

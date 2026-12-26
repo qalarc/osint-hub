@@ -4,7 +4,7 @@
  * lazily-fetched, 60s-cached per-case calls (getCase / getGraph).
  */
 import { api, type BatchResult } from './api';
-import { clear, emptyState, h, guarded, openModal, timeAgo, toast, truncate } from './dom';
+import { clear, emptyState, fmtTs, h, guarded, openModal, timeAgo, toast, truncate } from './dom';
 import { setHealth } from './caps';
 import { etypeColor } from './graph';
 import { ETYPES, type Case, type CaseGraph, type Entity, type Health, type Task } from './types';
@@ -384,7 +384,7 @@ export class Rail {
         h('span', { class: STATUS_DOT[c.status] ?? 'dot dot-off', title: c.status }),
         h('span', { class: 'case-name', title: c.name }, c.name),
         countEl,
-        h('span', { class: 'case-updated' }, timeAgo(c.updated_at)),
+        h('span', { class: 'case-updated', title: fmtTs(c.updated_at) }, timeAgo(c.updated_at)),
         h('button', {
           class: 'btn btn-ghost btn-xs case-del', type: 'button', title: 'delete case',
           onclick: (e: Event) => {
