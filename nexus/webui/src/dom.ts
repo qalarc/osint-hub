@@ -117,8 +117,15 @@ export function timeAgo(iso: string | null | undefined): string {
   if (hr < 24) return `${hr}h ago`;
   const d = Math.floor(hr / 24);
   if (d < 14) return `${d}d ago`;
-  return fmtTs(iso);
+  // older than that: the day itself, short. A full timestamp here
+  // ("2026-09-22 16:44") took the row's width from the name beside it — the
+  // operator's own case list read "A…", "H…", "g…" (seen 2026-12-27). The
+  // full time is a tooltip where it matters.
+  const then = new Date(t);
+  const day = `${then.getDate()} ${MONTH[then.getMonth()]}`;
+  return then.getFullYear() === new Date().getFullYear() ? day : `${day} ${String(then.getFullYear()).slice(2)}`;
 }
+const MONTH = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
 
 /** Elapsed between created_at and finished_at (or now), human short. */
 export function elapsed(created: string, finished?: string | null): string {
