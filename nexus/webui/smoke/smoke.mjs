@@ -281,6 +281,16 @@ async function run() {
     (await evaljs(`__nexus.graph.cy.getElementById('agg:e-user1').inside()`)) === true);
   check('collapse: aggregate label "▾ abrown — 10 hits"',
     (await evaljs(`__nexus.graph.cy.getElementById('agg:e-user1').data('label')`)) === '▾ abrown — 10 hits');
+  // the box is sized to its label: nothing is drawn beyond the amber (a fixed
+  // 30 px box left dark text on the dark canvas, legible only in its middle)
+  const aggBox = await evaljs(`(() => {
+    const n = __nexus.graph.cy.getElementById('agg:e-user1');
+    const a = n.boundingBox({ includeLabels: false, includeOverlay: false });
+    const b = n.boundingBox({ includeLabels: true, includeOverlay: false });
+    return { box: [Math.round(a.w), Math.round(a.h)], withLabel: [Math.round(b.w), Math.round(b.h)] };
+  })()`);
+  check('collapse: the aggregate is sized to its label',
+    aggBox.withLabel[0] <= aggBox.box[0] + 1 && aggBox.withLabel[1] <= aggBox.box[1] + 1, JSON.stringify(aggBox));
   check('collapse: 10 hit nodes hidden (.agg-hidden)',
     (await evaljs(`__nexus.graph.cy.nodes('.agg-hidden').length`)) === 10);
   check('collapse: counter 10 of 20 (9 survivors + aggregate)',

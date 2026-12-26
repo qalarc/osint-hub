@@ -62,8 +62,10 @@ const STYLES = [
       'text-background-opacity': 0.72,
       'text-background-padding': 2,
       'text-background-shape': 'roundrectangle',
-      'text-wrap': 'ellipsis',
-      'text-max-width': 110,
+      // wrapped, not cut: "qalarc @ youtube.com" was "qalarc @ youtube…" and
+      // still ran into its neighbour's label (seen 2026-12-27)
+      'text-wrap': 'wrap',
+      'text-max-width': 76,
       'min-zoomed-font-size': 5,
       'transition-property': 'opacity, border-color, border-width',
       'transition-duration': '160ms',
@@ -154,10 +156,18 @@ const STYLES = [
     style: { 'border-color': '#f87171', 'border-width': 2 },
   },
   {
-    // cluster-collapse aggregate ("▾ abrown — 225 hits") — amber box
+    // cluster-collapse aggregate ("▾ abrown — 225 hits") — amber box, sized
+    // to its label. It was a fixed 30 px square with the label inside: dark
+    // text on the dark canvas beyond the box, so only a few middle letters
+    // were ever legible (seen 2026-12-27).
     selector: 'node.agg-node',
     style: {
       shape: 'round-rectangle',
+      width: 'label',
+      height: 'label',
+      padding: 6,
+      'text-wrap': 'wrap',
+      'text-max-width': 140,
       'background-color': '#fbbf24',
       'background-opacity': 0.95,
       'border-color': '#f59e0b',
