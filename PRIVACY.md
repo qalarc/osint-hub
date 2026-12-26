@@ -1,6 +1,6 @@
 # Privacy & Use Notice — OSINT Hub (osint.qalarc.com)
 
-_Owner: qalarc · Contact: team@qalarc.com · Last updated: 2026-12-21_
+_Owner: qalarc · Contact: team@qalarc.com · Last updated: 2026-12-27_
 
 ## What this service does
 
@@ -85,3 +85,11 @@ Authorized research, exposure assessment, identity verification and security wor
 Prohibited: stalking, harassment, doxxing, discrimination, bulk/enumeration scraping, or any
 unlawful purpose. Platform terms of service apply to automated checks. Users are responsible
 for lawful use in their jurisdiction.
+
+## The repository's history
+
+Early revisions of this repository used a real personal phone number as an example
+in the README, in tests and in a few source files. It was replaced by placeholders on
+2026-12-26, and on 2026-12-27 the repository was recreated from a rewritten history, so
+no revision published here carries it. A clone taken before that date still holds the
+old history — re-clone rather than pull.
