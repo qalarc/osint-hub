@@ -419,18 +419,30 @@ fn name_hit_profile(
 
 /// Sweep handles through the hub, two at a time (the hub's own concurrency).
 /// → (counts, swept, skipped-as-already-swept).
+/// `until`: stop starting new sweeps once that moment has passed — the
+/// handles not reached stay unswept (and are counted with the skipped ones).
 pub(crate) async fn sweep_handles(
     state: &Arc<AppState>,
     cfg: &crate::config::ConnectorCfg,
     rec: &Arc<TaskRec>,
     handles: &[nexus_core::Entity],
     rescan: bool,
+    until: Option<std::time::Instant>,
 ) -> (crate::connectors::IngestCounts, usize, usize) {
     let mut total = crate::connectors::IngestCounts::default();
     let pending: Vec<&nexus_core::Entity> = handles.iter().filter(|h| rescan || !already_swept(&state.store, h)).collect();
-    let skipped = handles.len() - pending.len();
+    let mut skipped = handles.len() - pending.len();
     let mut swept = 0usize;
-    for pair in pending.chunks(2) {
+    for (i, pair) in pending.chunks(2).enumerate() {
+        // one sweep can take minutes when the line is slow; a seed that waits
+        // for all of them keeps its model (and its analyst) waiting (29 min
+        // for seven handles on a bad line, 2026-12-26)
+        if until.is_some_and(|t| std::time::Instant::now() >= t) {
+            let left = pending.len() - i * 2;
+            skipped += left;
+            log_line(rec, "warn", &format!("the sweep's time is spent — {left} handle(s) left unswept; the ones that matter can be swept from here"));
+            break;
+        }
         let futs = pair.iter().copied().map(|h| {
             // a handle nobody vouched for is a guess — fast pass (sherlock);
             // supplied, linked or name-confirmed handles go deep
@@ -1216,7 +1228,7 @@ async fn run_person_sweep(
         handles.push(ensure_handle(state, &rec.case_id, person, cand, "derived", json!({}))?);
     }
     let rescan = rec.params.get("rescan").and_then(|v| v.as_bool()).unwrap_or(false);
-    let (total, swept, skipped) = sweep_handles(state, cfg, rec, &handles, rescan).await;
+    let (total, swept, skipped) = sweep_handles(state, cfg, rec, &handles, rescan, None).await;
     if skipped > 0 {
         log_line(rec, "info", &format!("{skipped} candidate(s) already swept — pass rescan:true to run them again"));
     }
@@ -1323,7 +1335,7 @@ async fn run_investigate(
     log_line(rec, "info", "4/7 sweep — each handle through the hub (ranked hits, soft-404s filtered)");
     let g = nexus_core::load_graph(&state.store, &rec.case_id).map_err(|e| e.to_string())?;
     let handles = crate::connectors::identity::handles_of(&g, &person.id);
-    let (counts, swept, skipped) = sweep_handles(state, cfg, rec, &handles, rescan).await;
+    let (counts, swept, skipped) = sweep_handles(state, cfg, rec, &handles, rescan, None).await;
     total.merge(&counts);
     if skipped > 0 {
         log_line(rec, "info", &format!("{skipped} handle(s) already swept — pass rescan:true to run them again"));
@@ -1341,7 +1353,7 @@ async fn run_investigate(
     new_handles.truncate(8);
     if !new_handles.is_empty() {
         log_line(rec, "info", &format!("  {} account(s) listed on the sites — sweeping", new_handles.len()));
-        let (counts, _swept, _) = sweep_handles(state, cfg, rec, &new_handles, false).await;
+        let (counts, _swept, _) = sweep_handles(state, cfg, rec, &new_handles, false, None).await;
         total.merge(&counts);
         enrich_and_link(state, rec, &new_handles).await;
     }
@@ -1472,7 +1484,7 @@ async fn run_link_names(
         return Err(format!("link_names: target must be a username (got {})", handle.etype));
     }
     let only = [handle.clone()];
-    let (mut total, swept, _) = sweep_handles(state, cfg, rec, &only, false).await;
+    let (mut total, swept, _) = sweep_handles(state, cfg, rec, &only, false, None).await;
     if swept > 0 {
         log_line(rec, "info", &format!("swept {} — pulling the names behind its profiles", handle.label));
     }

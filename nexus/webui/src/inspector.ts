@@ -4,13 +4,59 @@
  */
 import { api, type MergePreview } from './api';
 import {
-  clear, emptyState, fmtTs, guarded, h, inputModal, openModal, toast, truncate,
+  clear, emptyState, fmtTs, guarded, h, inputModal, openModal, timeAgo, toast, truncate,
 } from './dom';
 import { caps, onCapsChange } from './caps';
 import { etypeColor } from './graph';
 import {
   type Entity, type EntityDetail, type PivotSuggestion, type Relation, type Task,
 } from './types';
+
+/** One value of an entity's record, as a line a person can read. */
+function said(v: unknown): string {
+  if (typeof v === 'string') return v;
+  if (typeof v === 'number' || typeof v === 'boolean') return String(v);
+  if (Array.isArray(v)) {
+    const parts = v.map(said);
+    return parts.length > 8 ? `${parts.length}: ${parts.slice(0, 8).join(', ')}…` : parts.join(', ');
+  }
+  if (v && typeof v === 'object') {
+    return Object.entries(v as Record<string, unknown>)
+      .filter(([, x]) => x !== null && x !== undefined && x !== '')
+      .map(([k, x]) => `${k.replace(/_/g, ' ')} ${said(x)}`)
+      .join(' · ');
+  }
+  return String(v);
+}
+
+/** The entity's record as rows: `[key, value]` for what is on file. */
+export function factsOf(data: unknown): Array<[string, string]> {
+  if (!data || typeof data !== 'object' || Array.isArray(data)) return [];
+  const out: Array<[string, string]> = [];
+  for (const [key, raw] of Object.entries(data as Record<string, unknown>)) {
+    if (raw === null || raw === undefined || raw === '') continue;
+    // the open-web search of a phone number, as one sentence
+    if (key === 'web' && raw && typeof raw === 'object' && !Array.isArray(raw)) {
+      const w = raw as Record<string, unknown>;
+      const n = (k: string) => Number(w[k] ?? 0);
+      const forms = Array.isArray(w.queries) ? w.queries.length : 0;
+      const text = [
+        `searched in ${forms} form${forms === 1 ? '' : 's'}`,
+        `${n('listed')} page${n('listed') === 1 ? '' : 's'} listed`,
+        `${n('read')} read`,
+        n('publishes') ? `${n('publishes')} publish it` : 'none read publishes it',
+        n('other') ? `${n('other')} about other numbers` : '',
+        n('unreadable') ? `${n('unreadable')} could not be read` : '',
+        n('failed_searches') ? `${n('failed_searches')} search${n('failed_searches') === 1 ? '' : 'es'} unanswered` : '',
+      ].filter(Boolean).join(' · ');
+      if (text) out.push(['open web', text]);
+      continue;
+    }
+    const text = said(raw);
+    if (text) out.push([key.replace(/_/g, ' '), text]);
+  }
+  return out;
+}
 
 export interface InspectorCallbacks {
   caseId(): string | null;
@@ -250,43 +296,66 @@ export class Inspector {
       relList.append(this.relRow(r, e.id));
     }
 
-    // evidence
-    const evList = h('div', { class: 'ev-list' });
-    if (d.evidence.length === 0) {
-      evList.append(h('div', { class: 'muted small pad6' }, 'no evidence attached'));
-    }
-    for (const v of d.evidence) {
-      evList.append(
-        h('div', { class: 'ev-item' },
-          h('div', { class: 'row gap6' },
-            h('span', { class: 'chip' }, v.kind),
-            h('span', { class: 'muted small' }, fmtTs(v.ts)),
-          ),
+    // evidence — the findings first; search-engine links to try by hand are
+    // folded away below them (a phone scan alone brings forty-odd)
+    // one line per finding: its kind, what it says, when — then the detail
+    const evidenceRow = (v: EntityDetail['evidence'][number]) =>
+      h('div', { class: 'ev-item' },
+        h('div', { class: 'ev-line' },
+          h('span', { class: 'chip' }, v.kind),
           v.url
             ? h('a', { class: 'ev-title', href: v.url, target: '_blank', rel: 'noopener noreferrer' },
               truncate(v.title ?? v.url, 80))
             : h('span', { class: 'ev-title' }, truncate(v.title ?? v.id, 80)),
-          v.snippet ? h('div', { class: 'ev-snippet' }, truncate(v.snippet, 180)) : null,
+          h('span', { class: 'muted small ev-ts', title: fmtTs(v.ts) }, timeAgo(v.ts)),
+        ),
+        v.snippet ? h('div', { class: 'ev-snippet' }, truncate(v.snippet, 180)) : null,
+      );
+    const isSearchLink = (v: EntityDetail['evidence'][number]) => (v.raw as { kind?: unknown } | null)?.kind === 'search_link';
+    const links = d.evidence.filter(isSearchLink);
+    const findings = d.evidence.filter((v) => !isSearchLink(v));
+    const evList = h('div', { class: 'ev-list' });
+    if (findings.length === 0 && links.length === 0) {
+      evList.append(h('div', { class: 'muted small pad6' }, 'no evidence attached'));
+    }
+    for (const v of findings) evList.append(evidenceRow(v));
+    if (links.length > 0) {
+      evList.append(
+        h('details', { class: 'ev-links' },
+          h('summary', null, `search links to try by hand · ${links.length}`),
+          h('div', { class: 'muted small ev-links-note' }, 'Search-engine pages, not findings — nothing here was read or checked.'),
+          ...links.map(evidenceRow),
         ),
       );
     }
+    const evidenceLabel = `evidence · ${findings.length}${links.length > 0 ? ` (+${links.length} search links)` : ''}`;
+
+    // what is on file, as rows a person can read; the JSON stays, below, for editing
+    const facts = factsOf(e.data);
+    const factsBlock = facts.length > 0
+      ? h('div', { class: 'field' },
+        h('span', { class: 'panel-label' }, 'on file'),
+        h('dl', { class: 'facts' }, ...facts.flatMap(([k, v]) => [h('dt', null, k), h('dd', null, v)])),
+      )
+      : null;
 
     this.bodyEl.append(
       h('div', { class: 'grid2 gap6' }, labelInput, etypeChip),
       h('div', { class: 'row gap8 conf-row' },
         h('span', { class: 'field-label' }, 'conf'), confRange, confVal, pinnedBtn,
       ),
-      h('div', { class: 'field' },
-        h('span', { class: 'field-label' }, 'data (json)'),
-        dataTa, applyData,
-      ),
+      ...(factsBlock ? [factsBlock] : []),
       h('div', { class: 'field' },
         h('span', { class: 'panel-label' }, `relations · ${d.relations.length}`),
         relList,
       ),
       h('div', { class: 'field' },
-        h('span', { class: 'panel-label' }, `evidence · ${d.evidence.length}`),
+        h('span', { class: 'panel-label' }, evidenceLabel),
         evList,
+      ),
+      h('div', { class: 'field' },
+        h('span', { class: 'field-label' }, 'data (json)'),
+        dataTa, applyData,
       ),
       ...(String(e.etype) === 'person' ? [this.sweepResultsSection(e), this.identitySection(e)] : []),
       ...(String(e.etype) === 'username' ? [this.handleIdentitySection(e)] : []),

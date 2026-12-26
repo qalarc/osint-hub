@@ -134,7 +134,7 @@ pub fn pivots_json(etype: &str, label: &str, data: &serde_json::Value) -> serde_
 // ─────────────────────────────────────── the real search (Z.AI search MCP)
 
 /// One result of a web search.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct SearchResult {
     pub title: String,
     pub link: String,
@@ -142,13 +142,63 @@ pub struct SearchResult {
     pub refer: String,
 }
 
+/// Why a search did not answer, as far as the provider said.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Failure {
+    /// Busy — a momentary rate limit. Asked again a little later, it answers.
+    Busy,
+    /// Spent for good: a quota that resets at a date, or a key refused.
+    Down,
+    /// Anything else: a line that dropped, a reply that could not be read.
+    Other,
+}
+
+/// Read the provider's reason. Measured on Z.AI's search, 2026-12-23…26: the
+/// same `-429` carries `1302 Rate limit reached for requests` — seconds clear
+/// it — and `1310 Weekly/Monthly Limit Exhausted. Your limit will reset at
+/// <date>` — only that date clears it. The first is a pause, the second is
+/// the run's answer; treating them alike (as this once did) blindfolded a
+/// run for one hiccup.
+pub fn classify(err: &str) -> Failure {
+    let lower = err.to_lowercase();
+    let spent = ["limit exhausted", "1310", "will reset at"].iter().any(|k| lower.contains(k));
+    let refused = ["http 401", "http 403", "unauthorized", "invalid api key", "insufficient balance"]
+        .iter()
+        .any(|k| lower.contains(k));
+    if spent || refused {
+        return Failure::Down;
+    }
+    if ["429", "1302", "rate limit", "too many requests"].iter().any(|k| lower.contains(k)) {
+        return Failure::Busy;
+    }
+    Failure::Other
+}
+
+/// Answers kept for the same query: when it was answered, and what it said.
+type Kept = std::collections::HashMap<String, (std::time::SystemTime, Vec<SearchResult>)>;
+
 /// Web search through Z.AI's search MCP — on the same key as the model. A
 /// search returns up to ten `{title, link, content, refer}` rows.
+///
+/// A busy provider is asked again (twice, after a pause); an answer is kept
+/// for a day and given again for the same query — the weekly quota is spent
+/// on new questions, not on asking yesterday's twice.
 pub struct WebSearch {
     url: String,
     key: String,
     /// one MCP session per client; re-opened if the server forgets it
     session: tokio::sync::Mutex<Option<String>>,
+    retry: std::time::Duration,
+    cache: tokio::sync::Mutex<Cache>,
+}
+
+#[derive(Default)]
+struct Cache {
+    ttl: std::time::Duration,
+    /// kept answers, between restarts
+    path: Option<std::path::PathBuf>,
+    loaded: bool,
+    entries: Kept,
 }
 
 impl WebSearch {
@@ -159,7 +209,17 @@ impl WebSearch {
         if url.is_empty() {
             return None;
         }
-        Some(Self { url, key, session: tokio::sync::Mutex::new(None) })
+        Some(Self {
+            url,
+            key,
+            session: tokio::sync::Mutex::new(None),
+            retry: std::time::Duration::from_millis(cfg.websearch_retry_ms),
+            cache: tokio::sync::Mutex::new(Cache {
+                ttl: std::time::Duration::from_secs(cfg.websearch_cache_hours.saturating_mul(3600)),
+                path: cfg.search_cache_path.clone(),
+                ..Default::default()
+            }),
+        })
     }
 
     /// Search. A `domain` becomes a `site:` term: the endpoint's own domain
@@ -174,15 +234,51 @@ impl WebSearch {
             Some(d) => format!("{query} site:{d}"),
             None => query.to_string(),
         };
+        let key = cache_key(&q);
+        if let Some(kept) = self.cached(&key).await {
+            return Ok(kept);
+        }
         let args = json!({"search_query": q});
-        match self.call(http, &args).await {
+        let answer = match self.asked(http, &args).await {
             // a session the server no longer knows: open a new one, once
             Err(e) if e.starts_with("session") => {
                 *self.session.lock().await = None;
-                self.call(http, &args).await
+                self.asked(http, &args).await
             }
             other => other,
+        };
+        if let Ok(results) = &answer {
+            self.remember(&key, results).await;
         }
+        answer
+    }
+
+    /// One search; a busy provider is asked again after a pause, then after
+    /// a longer one. Three refusals in a row are the answer.
+    async fn asked(&self, http: &reqwest::Client, args: &serde_json::Value) -> Result<Vec<SearchResult>, String> {
+        let mut pause = self.retry;
+        for attempt in 0..3 {
+            match self.call(http, args).await {
+                Err(e) if attempt < 2 && classify(&e) == Failure::Busy && !pause.is_zero() => {
+                    tokio::time::sleep(pause).await;
+                    pause = pause.saturating_mul(3);
+                }
+                other => return other,
+            }
+        }
+        Err("search did not answer".into())
+    }
+
+    async fn cached(&self, key: &str) -> Option<Vec<SearchResult>> {
+        let mut cache = self.cache.lock().await;
+        cache.load();
+        cache.get(key)
+    }
+
+    async fn remember(&self, key: &str, results: &[SearchResult]) {
+        let mut cache = self.cache.lock().await;
+        cache.load();
+        cache.put(key, results);
     }
 
     async fn call(&self, http: &reqwest::Client, args: &serde_json::Value) -> Result<Vec<SearchResult>, String> {
@@ -258,6 +354,82 @@ impl WebSearch {
         let headers = resp.headers().clone();
         let text = resp.text().await.map_err(|e| format!("web search read: {e}"))?;
         Ok((status, headers, text))
+    }
+}
+
+/// Queries differing only in case or spacing are one question.
+fn cache_key(q: &str) -> String {
+    q.split_whitespace().collect::<Vec<_>>().join(" ").to_lowercase()
+}
+
+/// One kept answer, as written to disk.
+#[derive(serde::Serialize, serde::Deserialize)]
+struct Written {
+    at: u64,
+    results: Vec<SearchResult>,
+}
+
+impl Cache {
+    /// Read the file once; answers older than the TTL are dropped.
+    fn load(&mut self) {
+        if self.loaded || self.ttl.is_zero() {
+            return;
+        }
+        self.loaded = true;
+        let Some(path) = &self.path else { return };
+        let Ok(text) = std::fs::read_to_string(path) else { return };
+        let Ok(written) = serde_json::from_str::<std::collections::HashMap<String, Written>>(&text) else { return };
+        let now = std::time::SystemTime::now();
+        self.entries = written
+            .into_iter()
+            .filter_map(|(q, w)| {
+                let at = std::time::UNIX_EPOCH + std::time::Duration::from_secs(w.at);
+                (now.duration_since(at).unwrap_or_default() < self.ttl).then_some((q, (at, w.results)))
+            })
+            .collect();
+    }
+
+    fn get(&self, key: &str) -> Option<Vec<SearchResult>> {
+        if self.ttl.is_zero() {
+            return None;
+        }
+        let (at, results) = self.entries.get(key)?;
+        (std::time::SystemTime::now().duration_since(*at).unwrap_or_default() < self.ttl).then(|| results.clone())
+    }
+
+    fn put(&mut self, key: &str, results: &[SearchResult]) {
+        if self.ttl.is_zero() {
+            return;
+        }
+        self.entries.insert(key.to_string(), (std::time::SystemTime::now(), results.to_vec()));
+        if self.entries.len() > 2000 {
+            let mut newest: Vec<(String, (std::time::SystemTime, Vec<SearchResult>))> = self.entries.drain().collect();
+            newest.sort_by(|a, b| b.1 .0.cmp(&a.1 .0));
+            newest.truncate(1500);
+            self.entries = newest.into_iter().collect();
+        }
+        if let Some(path) = &self.path {
+            self.save(path);
+        }
+    }
+
+    /// Written whole, to a sibling first — a half-written file is never read.
+    fn save(&self, path: &std::path::Path) {
+        let written: std::collections::HashMap<&str, Written> = self
+            .entries
+            .iter()
+            .map(|(q, (at, results))| {
+                (
+                    q.as_str(),
+                    Written { at: at.duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0), results: results.clone() },
+                )
+            })
+            .collect();
+        let Ok(body) = serde_json::to_vec(&written) else { return };
+        let sibling = path.with_extension("json.tmp");
+        if std::fs::write(&sibling, body).is_ok() {
+            let _ = std::fs::rename(&sibling, path);
+        }
     }
 }
 
@@ -362,5 +534,145 @@ mod tests {
         assert_eq!(q("a b", Some("x.com")), "a b site:x.com");
         assert_eq!(q("a b", Some("")), "a b");
         assert_eq!(q("a b", None), "a b");
+    }
+
+    /// The two refusals Z.AI's search gave in one week, in its own words.
+    #[test]
+    fn a_rate_limit_is_a_pause_and_a_spent_quota_is_final() {
+        let busy = "search error -429: MCP error -429: {\"error\":{\"code\":\"1302\",\"message\":\"Rate limit reached for requests\"}}";
+        let spent = "search error -429: MCP error -429: {\"error\":{\"code\":\"1310\",\"message\":\"Weekly/Monthly Limit Exhausted. Your limit will reset at 2026-12-26 00:06:39\"}}";
+        assert_eq!(classify(busy), Failure::Busy);
+        assert_eq!(classify(spent), Failure::Down, "the same -429, a different answer");
+        assert_eq!(classify("HTTP 401"), Failure::Down);
+        assert_eq!(classify("search refused: Insufficient balance"), Failure::Down);
+        assert_eq!(classify("web search unreachable: connection reset"), Failure::Other);
+        assert_eq!(classify("search text is not JSON"), Failure::Other);
+    }
+
+    #[test]
+    fn a_query_is_one_question_however_it_is_spelled() {
+        assert_eq!(cache_key("  Alexei   Brown "), "alexei brown");
+        assert_ne!(cache_key("alexei brown site:github.com"), cache_key("alexei brown"));
+    }
+
+    const FOUND: &str = "[{\"title\":\"A\",\"link\":\"https://a.example/x\",\"content\":\"about a\",\"refer\":\"ref\"}]";
+
+    fn error_body(code: u32, message: &str) -> String {
+        json!({"jsonrpc": "2.0", "id": 2, "error": {"code": -429, "message": format!("MCP error -429: {{\"error\":{{\"code\":\"{code}\",\"message\":\"{message}\"}}}}")}}).to_string()
+    }
+
+    /// A local search endpoint: `initialize` is always answered; every search
+    /// gets the next code in `script` (0 = a result, 1302 = busy, 1310 = spent).
+    async fn serve(script: &'static [u32]) -> (String, std::sync::Arc<std::sync::atomic::AtomicUsize>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://127.0.0.1:{}/mcp", listener.local_addr().unwrap().port());
+        let taken = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counter = taken.clone();
+        tokio::spawn(async move {
+            let mut script = script.iter();
+            loop {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let mut got = Vec::new();
+                let mut buf = [0u8; 4096];
+                while let Ok(Ok(n)) = tokio::time::timeout(std::time::Duration::from_millis(80), sock.read(&mut buf)).await {
+                    if n == 0 {
+                        break;
+                    }
+                    got.extend_from_slice(&buf[..n]);
+                }
+                let body = if String::from_utf8_lossy(&got).contains("initialize") {
+                    "{}".to_string()
+                } else {
+                    counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    match script.next() {
+                        Some(0) => json!({"jsonrpc": "2.0", "id": 2, "result": {"content": [{"type": "text", "text": FOUND}], "isError": false}}).to_string(),
+                        Some(1310) => error_body(1310, "Weekly/Monthly Limit Exhausted. Your limit will reset at 2026-12-26 00:06:39"),
+                        _ => error_body(1302, "Rate limit reached for requests"),
+                    }
+                };
+                let reply = format!("HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}", body.len());
+                sock.write_all(reply.as_bytes()).await.unwrap();
+            }
+        });
+        (url, taken)
+    }
+
+    fn client(url: String, retry_ms: u64, cache_hours: u64, path: Option<std::path::PathBuf>) -> WebSearch {
+        WebSearch {
+            url,
+            key: "test-key".into(),
+            session: tokio::sync::Mutex::new(None),
+            retry: std::time::Duration::from_millis(retry_ms),
+            cache: tokio::sync::Mutex::new(Cache {
+                ttl: std::time::Duration::from_secs(cache_hours * 3600),
+                path,
+                loaded: false,
+                entries: Default::default(),
+            }),
+        }
+    }
+
+    fn http() -> reqwest::Client {
+        reqwest::Client::builder().no_proxy().build().unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_busy_provider_is_asked_again() {
+        let (url, taken) = serve(&[1302, 0]).await;
+        let rs = client(url, 1, 0, None).search(&http(), "a name", None).await.unwrap();
+        assert_eq!(rs.len(), 1);
+        assert_eq!(taken.load(std::sync::atomic::Ordering::SeqCst), 2, "asked again");
+    }
+
+    #[tokio::test]
+    async fn a_spent_quota_is_the_answer_once() {
+        let (url, taken) = serve(&[1310, 0]).await;
+        let err = client(url, 1, 0, None).search(&http(), "a name", None).await.unwrap_err();
+        assert_eq!(classify(&err), Failure::Down, "{err}");
+        assert_eq!(taken.load(std::sync::atomic::Ordering::SeqCst), 1, "not asked again");
+    }
+
+    #[tokio::test]
+    async fn three_busy_answers_in_a_row_are_the_answer() {
+        let (url, taken) = serve(&[1302, 1302, 1302, 0]).await;
+        let err = client(url, 1, 0, None).search(&http(), "a name", None).await.unwrap_err();
+        assert!(err.contains("1302"), "{err}");
+        assert_eq!(taken.load(std::sync::atomic::Ordering::SeqCst), 3);
+    }
+
+    #[tokio::test]
+    async fn the_same_question_is_answered_from_memory_and_from_disk() {
+        use std::sync::atomic::Ordering::SeqCst;
+        let (url, taken) = serve(&[0]).await;
+        let path = std::env::temp_dir().join(format!("websearch-cache-test-{}.json", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let again = client(url.clone(), 0, 24, Some(path.clone()));
+        for _ in 0..2 {
+            assert_eq!(again.search(&http(), "Alexei Brown", None).await.unwrap().len(), 1);
+        }
+        assert_eq!(taken.load(SeqCst), 1, "the second ask was answered from memory");
+        // a restart: the same answer, read back from the file
+        let restarted = client(url, 0, 24, Some(path.clone()));
+        assert_eq!(restarted.search(&http(), "  alexei   BROWN ", None).await.unwrap().len(), 1, "one question however spelled");
+        assert_eq!(taken.load(SeqCst), 1);
+        // an answer too old is not read back
+        std::fs::write(&path, "{\"old question\":{\"at\":1,\"results\":[]}}").unwrap();
+        let mut kept = Cache {
+            ttl: std::time::Duration::from_secs(3600),
+            path: Some(path.clone()),
+            loaded: false,
+            entries: Default::default(),
+        };
+        kept.load();
+        assert!(kept.get("old question").is_none(), "written in 1970: dropped");
+        let _ = std::fs::remove_file(&path);
+        // and with no keeping, every ask is asked
+        let (url2, taken2) = serve(&[0, 0]).await;
+        let forgetful = client(url2, 0, 0, None);
+        for _ in 0..2 {
+            forgetful.search(&http(), "x", None).await.unwrap();
+        }
+        assert_eq!(taken2.load(SeqCst), 2);
     }
 }

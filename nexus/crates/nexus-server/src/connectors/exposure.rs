@@ -49,7 +49,7 @@ struct Class {
 }
 
 const CLASSES: &[Class] = &[
-    Class { id: "linkage", name: "Linkability", weight: 0.25, question: "Starting from the name alone, how far does the chain reach?" },
+    Class { id: "linkage", name: "Linkability", weight: 0.20, question: "Starting from the name alone, how far does the chain reach?" },
     Class { id: "breach", name: "Breach exposure", weight: 0.15, question: "Is the e-mail address in known breaches?" },
     Class { id: "stealer", name: "Infostealer logs", weight: 0.10, question: "Did an infected machine carry the e-mail address?" },
     Class { id: "registrations", name: "E-mail registrations", weight: 0.10, question: "How many services hold an account for the e-mail?" },
@@ -58,7 +58,7 @@ const CLASSES: &[Class] = &[
     Class { id: "disclosure", name: "What accounts state", weight: 0.10, question: "Name, location, photo or employer published on profiles?" },
     Class { id: "website", name: "Personal website", weight: 0.05, question: "Does a site of theirs publish contact details?" },
     Class { id: "image", name: "Photo exposure", weight: 0.05, question: "Where does the photo appear?" },
-    Class { id: "web", name: "People-search & web mentions", weight: 0.0, question: "Data-broker listings, mentions, where the phone number appears" },
+    Class { id: "web", name: "People-search & web mentions", weight: 0.05, question: "Pages about the person; where the phone number is published" },
 ];
 
 struct ClassRow {
@@ -876,7 +876,93 @@ impl Assessor<'_> {
     /// up. Examined once a search has run. A result counts against the subject
     /// only where Jev graded it about them; an ungraded result that carries the
     /// name is a mention, and is reported as one.
-    fn web(&self, c: &Class) -> (ClassRow, Vec<Finding>) {
+    /// The person's own phone numbers: given at intake, or joined to them by a `uses`.
+    fn phones(&self) -> Vec<Entity> {
+        self.g
+            .nodes
+            .iter()
+            .filter(|n| n.etype.as_str() == "phone" && identity::joined_by_use(self.g, &self.person.id, &n.id))
+            .cloned()
+            .collect()
+    }
+
+    /// Where the phone number appears on the open web. Searched for in its
+    /// forms, every result read; a page counts only when its own text carries
+    /// the number — an engine asked for one number lists pages about others.
+    fn number_web(&self, c: &Class) -> (ClassRow, Vec<Finding>) {
+        let phones = self.phones();
+        if phones.is_empty() {
+            return (unchecked("no phone number on file"), Vec::new());
+        }
+        let published: Vec<Evidence> = phones
+            .iter()
+            .flat_map(|p| evidence(self.store, &p.id))
+            .filter(|e| {
+                e.raw.get("source").and_then(Value::as_str) == Some("phone_web")
+                    && e.raw.pointer("/state").and_then(Value::as_str) == Some("publishes")
+            })
+            .collect();
+        let searched = |p: &Entity| p.data.get("web").and_then(Value::as_object).map(|w| w.clone()).is_some();
+        let stats: Vec<&serde_json::Map<String, Value>> =
+            phones.iter().filter(|p| searched(p)).filter_map(|p| p.data.get("web").and_then(Value::as_object)).collect();
+        if published.is_empty() && stats.is_empty() {
+            return (
+                unchecked("the open web has not been searched for the phone number — it is searched when the number is scanned on an instance with a search key"),
+                Vec::new(),
+            );
+        }
+        let forms: usize = stats.iter().filter_map(|w| w.get("queries").and_then(Value::as_array)).map(Vec::len).sum();
+        let listed: u64 = stats.iter().filter_map(|w| w.get("listed").and_then(Value::as_u64)).sum();
+        let unreadable: Vec<String> = stats.iter().filter_map(|w| w.get("could_not_read").and_then(Value::as_array)).flatten().filter_map(Value::as_str).map(String::from).collect();
+        let failed: u64 = stats.iter().filter_map(|w| w.get("failed_searches").and_then(Value::as_u64)).sum();
+        let read = format!("{forms} form(s) of the number searched · {listed} page(s) listed");
+        if !published.is_empty() {
+            let url_of = |e: &Evidence| e.url.clone().or_else(|| e.raw.get("url").and_then(Value::as_str).map(String::from));
+            let pages: Vec<Value> = published
+                .iter()
+                .filter_map(|e| url_of(e).map(|u| json!({"title": e.title, "url": u, "found": e.snippet})))
+                .take(8)
+                .collect();
+            let score = if published.len() >= 3 { 60 } else { 40 };
+            return (
+                row(Outcome::Exposed, Some(score), format!("{} page(s) publish the phone number — {read}", published.len())),
+                vec![finding(
+                    c,
+                    Severity::Medium,
+                    format!("The phone number is published on {} page(s)", published.len()),
+                    format!("{read}. Each page was read; the number is in its text."),
+                    "A published number is one search away for anyone. Where a page is yours, remove the number or replace it with a form; where it is not, ask the site — most honour a removal request for personal numbers.",
+                    pages,
+                    0.85,
+                )],
+            );
+        }
+        if !unreadable.is_empty() || failed > 0 {
+            let mut why = Vec::new();
+            if !unreadable.is_empty() {
+                why.push(format!("{} listed page(s) could not be read ({})", unreadable.len(), list(&unreadable, 4)));
+            }
+            if failed > 0 {
+                why.push(format!("{failed} search(es) did not answer"));
+            }
+            return (
+                row(Outcome::Exposed, Some(10), format!("nothing read publishes the number — {read}; {}", why.join("; "))),
+                vec![finding(
+                    c,
+                    Severity::Low,
+                    "The open web was searched for the phone number; some listed pages could not be read".to_string(),
+                    format!("{read}. {}", why.join("; ")),
+                    "Open the pages by hand from the number's search links before calling this clean.",
+                    unreadable.iter().take(6).map(|u| json!({"title": u, "url": u})).collect(),
+                    0.4,
+                )],
+            );
+        }
+        (row(Outcome::Clear, Some(0), format!("nothing read publishes the phone number — {read}")), Vec::new())
+    }
+
+    /// Mentions found by searching the name.
+    fn name_web(&self, c: &Class) -> (ClassRow, Vec<Finding>) {
         let results: Vec<Evidence> = evidence(self.store, &self.person.id)
             .into_iter()
             .filter(|e| e.raw.get("source").and_then(Value::as_str) == Some("web_search"))
@@ -968,6 +1054,29 @@ impl Assessor<'_> {
             },
             Vec::new(),
         )
+    }
+
+    /// The open web, for the name and for the number: two reads of one class.
+    /// Either alone is examined; where both are, the worse score stands.
+    fn web(&self, c: &Class) -> (ClassRow, Vec<Finding>) {
+        let (names, mut findings) = self.name_web(c);
+        let (numbers, number_findings) = self.number_web(c);
+        findings.extend(number_findings);
+        let examined = |r: &ClassRow| !matches!(r.outcome, Outcome::NotChecked);
+        let score = match (names.score, numbers.score) {
+            (Some(a), Some(b)) => Some(a.max(b)),
+            (a, b) => a.or(b),
+        };
+        if !examined(&names) && !examined(&numbers) {
+            let needs = match (names.needs.clone(), numbers.needs.clone()) {
+                (Some(a), Some(b)) => Some(format!("{a}; {b}")),
+                (a, b) => a.or(b),
+            };
+            return (ClassRow { outcome: Outcome::NotChecked, score: None, summary: "not examined".into(), needs }, findings);
+        }
+        let summary = [names.summary, numbers.summary].into_iter().filter(|s| s != "not examined").collect::<Vec<_>>().join(" · ");
+        let outcome = if score.unwrap_or(0) > 0 { Outcome::Exposed } else { Outcome::Clear };
+        (row(outcome, score, summary), findings)
     }
 
     fn run(&self) -> Value {
@@ -1194,7 +1303,7 @@ mod tests {
         let r = assess(&store, &case, &p.id).unwrap();
         assert_eq!((class(&r, "web")["outcome"].as_str(), class(&r, "web")["score"].as_u64()), (Some("exposed"), Some(30)));
         assert!(r["findings"].as_array().unwrap().iter().any(|f| f["title"].as_str().unwrap().starts_with("1 web page(s) about the subject")));
-        assert_eq!(r["examined"], 1, "web is examined, though it carries no weight");
+        assert_eq!(r["examined"], 1);
 
         // every result graded, none about the subject
         let (store, case) = setup();
@@ -1218,6 +1327,64 @@ mod tests {
         let r = assess(&store, &case, &p.id).unwrap();
         assert_eq!(class(&r, "web")["outcome"], "not_checked");
         assert!(class(&r, "web")["needs"].as_str().unwrap().contains("JEV_API_KEY"));
+    }
+
+    #[test]
+    fn a_number_on_the_open_web_is_read_by_its_pages_not_by_its_results() {
+        // searched in its forms, every page read, none publishes it: examined, clear
+        let (store, case) = setup();
+        let p = ent(&store, &case, EType::Person, "Alexei Brown", json!({}));
+        let phone = ent(
+            &store,
+            &case,
+            EType::Phone,
+            "+61400000001",
+            json!({"origin": "provided", "web": {"queries": ["a", "b", "c"], "listed": 10, "read": 8, "publishes": 0, "other": 8, "unreadable": 0,
+                "failed_searches": 0, "could_not_read": []}}),
+        );
+        rel(&store, &case, &p, &phone, "uses");
+        let r = assess(&store, &case, &p.id).unwrap();
+        assert_eq!((class(&r, "web")["outcome"].as_str(), class(&r, "web")["score"].as_u64()), (Some("clear"), Some(0)));
+        assert!(class(&r, "web")["summary"].as_str().unwrap().contains("nothing read publishes the phone number"));
+
+        // a page whose text carries the number
+        ev(
+            &store,
+            &case,
+            &phone,
+            "Publishes this number: A club's contact page",
+            json!({"source": "phone_web", "state": "publishes", "url": "https://club.example/contact", "snippet": "Call 0400 000 001"}),
+        );
+        let r = assess(&store, &case, &p.id).unwrap();
+        assert_eq!((class(&r, "web")["outcome"].as_str(), class(&r, "web")["score"].as_u64()), (Some("exposed"), Some(40)));
+        let f = r["findings"].as_array().unwrap().iter().find(|f| f["title"].as_str() == Some("The phone number is published on 1 page(s)")).expect("the finding");
+        assert_eq!(f["severity"], "medium");
+        assert_eq!(f["evidence"][0]["url"], "https://club.example/contact");
+
+        // listed but unreadable: said so, and not called clean
+        let (store, case) = setup();
+        let p = ent(&store, &case, EType::Person, "Alexei Brown", json!({}));
+        let phone = ent(
+            &store,
+            &case,
+            EType::Phone,
+            "+61400000001",
+            json!({"origin": "provided", "web": {"queries": ["a"], "listed": 3, "read": 3, "publishes": 0, "other": 2, "unreadable": 1,
+                "failed_searches": 0, "could_not_read": ["https://wall.example/x"]}}),
+        );
+        rel(&store, &case, &p, &phone, "uses");
+        let r = assess(&store, &case, &p.id).unwrap();
+        assert_eq!((class(&r, "web")["outcome"].as_str(), class(&r, "web")["score"].as_u64()), (Some("exposed"), Some(10)));
+        assert!(r["findings"].as_array().unwrap().iter().any(|f| f["title"].as_str().unwrap().contains("could not be read")));
+
+        // never searched for: unexamined, with what would examine it
+        let (store, case) = setup();
+        let p = ent(&store, &case, EType::Person, "Alexei Brown", json!({}));
+        let phone = ent(&store, &case, EType::Phone, "+61400000001", json!({"origin": "provided"}));
+        rel(&store, &case, &p, &phone, "uses");
+        let r = assess(&store, &case, &p.id).unwrap();
+        assert_eq!(class(&r, "web")["outcome"], "not_checked");
+        assert!(class(&r, "web")["needs"].as_str().unwrap().contains("phone number"));
     }
 
     #[test]
@@ -1309,7 +1476,7 @@ mod tests {
         assert_eq!(chain, ["name", "account", "website", "email", "phone"]);
         let sev: Vec<&str> = r["findings"].as_array().unwrap().iter().map(|f| f["severity"].as_str().unwrap()).collect();
         assert_eq!(sev[..2], ["critical", "critical"], "worst first: {sev:?}");
-        assert_eq!(r["score"], json!(76), "weighted over the examined classes only");
+        assert_eq!(r["score"], json!(75), "weighted over the examined classes only (the web class now carries 0.05, taken from linkability)");
         let titles: Vec<&str> = r["findings"].as_array().unwrap().iter().map(|f| f["title"].as_str().unwrap()).collect();
         assert!(!titles.iter().any(|t| t.starts_with("2 accounts")), "a same-handle account is not the person's: {titles:?}");
         assert_eq!(class(&r, "footprint")["summary"], "1 confirmed · 1 same-handle account(s) of unverified owner");

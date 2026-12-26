@@ -2403,6 +2403,8 @@ function buildRanked(job) {
 
   const box = el('section', 'card rank');
   box.setAttribute('aria-label', 'Ranked findings');
+  const rows = Array.isArray(job.results) ? job.results : [];
+  const phoneOnly = rows.length > 0 && rows.every(r => !r || r.qtype === 'phone');
   const head = el('div', 'rank-head');
   head.appendChild(el('h3', null, 'Ranked findings'));
   const counts = {};
@@ -2412,7 +2414,7 @@ function buildRanked(job) {
   const v = job.verify || {};
   if (v.state === 'pending') parts.push('checking pages…');
   else if (v.confirmed) parts.push(v.confirmed + ' page' + (v.confirmed === 1 ? '' : 's') + ' confirmed live');
-  head.appendChild(el('span', 'rank-sum', parts.length ? parts.join(' · ') : (all.length ? 'no trustworthy hits' : 'no account hits')));
+  head.appendChild(el('span', 'rank-sum', parts.length ? parts.join(' · ') : (all.length ? 'no trustworthy hits' : (phoneOnly ? 'the number’s facts, not accounts' : 'no account hits'))));
   box.appendChild(head);
   if (all.length) {
     box.appendChild(el('p', 'rank-note',
@@ -2420,7 +2422,15 @@ function buildRanked(job) {
   }
 
   if (!all.length) {
-    box.appendChild(el('p', 'rank-empty', 'No platform answered for this subject. That is a real result: the handle is likely unclaimed — try variants, or hand the name to NEXUS.'));
+    /* what "nothing found" means depends on what was searched for: no
+       platform is asked about a phone number — this tool reads the number */
+    const facts = rows.filter(r => r && r.qtype === 'phone').reduce((n, r) => n + (r.info || []).filter(i => i && 'value' in i).length, 0);
+    const links = rows.filter(r => r && r.qtype === 'phone').reduce((n, r) => n + (r.info || []).filter(i => i && i.url).length, 0);
+    box.appendChild(el('p', 'rank-empty', phoneOnly
+      ? 'No platform is searched for a phone number: accounts are found from a username or an e-mail address. This tool reads the number itself — ' + facts + ' fact' + (facts === 1 ? '' : 's') + ' below' + (links ? ', and ' + links + ' search-engine links to try by hand' : '') + '. To find the accounts behind it, add the person’s name and send the case to NEXUS.'
+      : 'No platform answered for this subject. That is a real result: the handle is likely unclaimed — try variants, or hand the name to NEXUS.'));
+    if (phoneOnly) box.appendChild(el('p', 'rank-note',
+      'Messaging apps (WhatsApp, Signal, Telegram) cannot be checked from here: their public pages answer the same for any number, and only a signed-in app learns more.'));
     return box;
   }
   const list = el('ol', 'rank-list');
@@ -2500,7 +2510,16 @@ function foundSummary(r) {
   const found = Array.isArray(r.found) ? r.found : [];
   const reported = (r.found_count != null) ? r.found_count : null;
   const total = Math.max(reported != null ? reported : 0, found.length);
-  if (!total) return r.status === 'done' ? '0 found' : '—';
+  if (!total) {
+    if (r.status !== 'done') return '—';
+    /* the phone tool finds nothing because it looks for nothing: it reads the number */
+    if (r.qtype === 'phone') {
+      const info = Array.isArray(r.info) ? r.info : [];
+      const n = info.filter(i => i && 'value' in i).length;
+      return n + ' fact' + (n === 1 ? '' : 's');
+    }
+    return '0 found';
+  }
   const visible = applyDatingFilter(found).length;
   if (state.jobOrigin === 'dating' && state.datingOnly && visible < total) return visible + '/' + total + ' shown';
   if (reported != null && reported > found.length) return reported + ' found';
@@ -2554,8 +2573,13 @@ function buildToolCard(r) {
     visible.forEach(f => list.appendChild(evidenceRow(f)));
     body.appendChild(list);
   } else {
+    const info = Array.isArray(r.info) ? r.info : [];
+    const facts = info.filter(i => i && 'value' in i).length;
+    const links = info.filter(i => i && i.url).length;
     body.appendChild(el('p', 'tr-empty',
-      r.status === 'done' ? 'No accounts found on this tool.' : 'Waiting for results…'));
+      r.status !== 'done' ? 'Waiting for results…'
+        : r.qtype === 'phone' ? facts + ' fact' + (facts === 1 ? '' : 's') + ' read off the number' + (links ? ' · ' + links + ' search links' : '') + ' — nothing to find: no platform is asked about a phone number'
+        : 'No accounts found on this tool.'));
   }
   const note = datingFilterNote(found.length, visible.length);
   if (note) body.appendChild(el('p', 'tr-note', note));
@@ -2745,7 +2769,12 @@ function buildMarkdown(job) {
         found.forEach(f => out.push('| ' + mdCell(f.site) + ' | ' + mdCell(f.url) + ' | ' + mdCell(f.http_status) + ' |'));
         out.push('');
       } else {
-        out.push('_No accounts found on this tool._');
+        const info = Array.isArray(r.info) ? r.info : [];
+        const nFacts = info.filter(i => i && 'value' in i).length;
+        const nLinks = info.filter(i => i && i.url).length;
+        out.push('_' + (r.qtype === 'phone'
+          ? nFacts + ' fact' + (nFacts === 1 ? '' : 's') + ' read off the number' + (nLinks ? ' · ' + nLinks + ' search links' : '') + ' — no platform is asked about a phone number'
+          : 'No accounts found on this tool.') + '_');
         out.push('');
       }
       const facts = infoFacts(r);

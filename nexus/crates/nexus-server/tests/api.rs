@@ -33,6 +33,9 @@ fn test_config(dir: &std::path::Path) -> Config {
             agent_model: String::new(),
             agent_effort: "medium".into(),
             websearch_url: "http://127.0.0.1:1/websearch".into(),
+            websearch_retry_ms: 0,
+            websearch_cache_hours: 0,
+            search_cache_path: None,
             browser: None,
             browser_networks: Vec::new(),
         },
@@ -735,8 +738,15 @@ async fn t18_phone_facts_ingest_by_key() {
     assert_eq!(phone["data"]["Carrier"], "Telstra");
     assert_eq!(phone["data"]["Country"], "AU");
     let ev = api(&base, "GET", &format!("/api/entities/{}/evidence", phone["id"].as_str().unwrap()), None).await;
-    let titles: Vec<&str> = ev["evidence"].as_array().unwrap().iter().map(|x| x["title"].as_str().unwrap_or("")).collect();
-    assert!(titles.iter().any(|t| t.contains("search pivot")), "pivot kept as evidence: {titles:?}");
+    let rows = ev["evidence"].as_array().unwrap();
+    let titles: Vec<&str> = rows.iter().map(|x| x["title"].as_str().unwrap_or("")).collect();
+    assert!(
+        titles.iter().any(|t| t.contains("search link: 61400000001")),
+        "the search link is kept, titled for what it searches instead of forty rows all saying the same: {titles:?}"
+    );
+    let link = rows.iter().find(|x| x["title"].as_str().is_some_and(|t| t.starts_with("search link:"))).unwrap();
+    assert_eq!(link["raw"]["kind"], "search_link", "marked as a link, so the workbench folds it away from the findings: {link}");
+    assert_eq!(link["snippet"], "a search-engine page to try by hand", "{link}");
 }
 
 #[tokio::test]
@@ -1324,13 +1334,13 @@ async fn t30_a_handle_swept_lightly_gets_the_full_site_list_once_it_is_vouched_f
     assert_eq!(scans[1].2, vec!["sherlock".to_string(), "maigret".to_string()], "vouched for → the full site list");
     let logs = log_lines(&done);
     assert!(logs.iter().any(|l| l.contains("swept qalarc with the full site list")), "{logs:?}");
-    assert!(logs.iter().any(|l| l.contains("swept earlier — 1 profile(s) on file")), "asked for again in the same run: {logs:?}");
+    assert!(logs.iter().any(|l| l.contains("swept in full earlier — 1 profile(s) on file")), "asked for again in the same run: {logs:?}");
     let g = api(&base, "GET", &format!("/api/cases/{id}/graph"), None).await;
     let h = g["nodes"].as_array().unwrap().iter().find(|n| n["label"] == "qalarc").unwrap();
     assert!(h["data"]["swept_fast"].is_null(), "the full list clears the stamp: {}", h["data"]);
     let requests = model.lock().unwrap().requests.clone();
     assert!(
-        user_message(&requests[2]).contains("1 profile(s) from a light pass — sweep_handle again for the full site list"),
+        user_message(&requests[2]).contains("1 profile(s) from the quick pass — sweep_handle again for the full site list"),
         "the model is told what is worth doing: {}",
         user_message(&requests[2])
     );
@@ -1441,7 +1451,7 @@ async fn t34_the_seed_sweeps_what_the_name_search_founds() {
     let requests = model.lock().unwrap().requests.clone();
     let first = user_message(&requests[0]);
     assert!(
-        first.contains("\n  qalarc — ") && first.contains("1 profile(s) from a light pass") && first.contains("0 profile(s) read"),
+        first.contains("\n  qalarc — ") && first.contains("1 profile(s) from the quick pass") && first.contains("0 profile(s) read"),
         "the first turn sees profiles: {first}"
     );
     assert!(log_lines(&done).iter().any(|l| l.contains("seed — where those 1 handle(s) exist")), "{:?}", log_lines(&done));
@@ -1530,13 +1540,53 @@ async fn t36_the_model_may_ask_for_a_full_sweep_twice_at_most_and_never_twice_fo
     assert_eq!(tools, vec![vec!["sherlock"], vec!["sherlock", "maigret"], vec!["sherlock"]], "{scans:?}");
     let logs = log_lines(&done);
     assert!(logs.iter().any(|l| l.contains("swept qalarc with the full site list")), "{logs:?}");
-    assert!(logs.iter().any(|l| l.contains("swept earlier — 1 profile(s) on file")), "{logs:?}");
+    assert!(logs.iter().any(|l| l.contains("swept in full earlier — 1 profile(s) on file")), "{logs:?}");
     let requests = model.lock().unwrap().requests.clone();
     assert!(
-        user_message(&requests[1]).contains("full: true on sweep_handle gives the full site list"),
-        "the model is told it can ask: {}",
+        user_message(&requests[1]).contains("with full: true) searches the full site list"),
+        "the model is told what a second ask costs: {}",
         user_message(&requests[1])
     );
+}
+
+/// Seen live on 2026-12-26: the model swept a handle in turn 1 without the
+/// flag, was told in the view that the full site list was one ask away, asked
+/// again the same way, was refused as "swept earlier", asked a third time —
+/// and the run ended on two idle turns with no search ever run.
+#[tokio::test]
+async fn t44_asking_again_for_a_quick_pass_handle_is_asking_for_the_full_list() {
+    let dir = tempdir();
+    let (hub, scans) = spawn_recording_hub(true).await;
+    let (glm, _model) = spawn_mock_glm(&[
+        r#"{"reason":"a plain spelling of the name","actions":[{"tool":"sweep_handle","args":{"handle":"qalarc"}}]}"#,
+        r#"{"reason":"sweep it again for the full list","actions":[{"tool":"sweep_handle","args":{"handle":"qalarc"}}]}"#,
+        r#"{"reason":"and once more, the same way","actions":[{"tool":"sweep_handle","args":{"handle":"qalarc"}}]}"#,
+        r###"{"reason":"done","done":true,"summary":"## Notes\n\nOne full sweep, asked for plainly."}"###,
+    ])
+    .await;
+    let mut cfg = test_config(&dir);
+    cfg.connectors.hub_url = hub;
+    cfg.connectors.glm_api_key = Some("test-key".into());
+    cfg.connectors.glm_api_base = glm;
+    let base = spawn_app(cfg).await;
+    let (id, pid) = person_case(&base).await;
+    let t = api(&base, "POST", &format!("/api/cases/{id}/tasks"), Some(json!({
+        "kind": "agent_investigate", "target": pid, "params": {"seed_names": false}
+    })))
+    .await;
+    let done = wait_task(&base, t["task"]["id"].as_str().unwrap()).await;
+    assert_eq!(done["status"], "done", "{done}");
+    let scans = scans.lock().unwrap().clone();
+    let tools: Vec<Vec<String>> = scans.iter().map(|s| s.2.clone()).collect();
+    // the quick pass; then the full list, asked for without the flag; nothing more for that handle
+    assert_eq!(tools, vec![vec!["sherlock"], vec!["sherlock", "maigret"]], "{scans:?}");
+    let logs = log_lines(&done);
+    assert!(logs.iter().any(|l| l.contains("swept qalarc with the full site list")), "{logs:?}");
+    assert!(
+        logs.iter().any(|l| l.contains("swept in full earlier — 1 profile(s) on file") && l.contains("web_search")),
+        "the third ask says the handle is done and where to go next: {logs:?}"
+    );
+    assert!(done["summary"].as_str().unwrap().contains("the model said it was finished"), "not stopped as idle: {}", done["summary"]);
 }
 
 /// A page only a browser gets, on the loopback: it says one thing in its

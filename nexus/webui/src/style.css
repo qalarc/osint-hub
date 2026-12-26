@@ -623,9 +623,32 @@ select.input-sm { cursor: pointer; }
   flex-direction: column;
   gap: 3px;
 }
+.ev-line { display: flex; align-items: baseline; gap: 6px; min-width: 0; }
+.ev-line .chip { flex: none; }
+.ev-line .ev-title { min-width: 0; overflow-wrap: anywhere; }
+.ev-ts { margin-left: auto; flex: none; white-space: nowrap; }
 .ev-title { color: var(--accent); font-size: 11px; text-decoration: none; }
 a.ev-title:hover { text-decoration: underline; }
 .ev-snippet { color: var(--faint); font-size: 10px; line-height: 1.4; }
+
+/* search-engine links, folded away from the findings */
+.ev-links { margin-top: 6px; border-top: 1px dashed var(--hairline-2); padding-top: 6px; }
+.ev-links > summary { cursor: pointer; color: var(--muted); font-size: 11px; user-select: none; }
+.ev-links > summary:hover { color: var(--text); }
+.ev-links > summary:focus-visible { outline: 1px solid var(--accent-dim); outline-offset: 2px; }
+.ev-links-note { padding: 4px 0 0; }
+
+/* the entity's record, as rows a person can read */
+.facts {
+  display: grid;
+  grid-template-columns: minmax(84px, auto) 1fr;
+  gap: 2px 10px;
+  margin: 4px 0 0;
+  font-size: 11.5px;
+  line-height: 1.45;
+}
+.facts dt { color: var(--muted); overflow-wrap: anywhere; }
+.facts dd { margin: 0; color: var(--text); overflow-wrap: anywhere; }
 
 .actions-field { border-top: 1px solid var(--hairline); margin-top: 4px; }
 .actions-grid {

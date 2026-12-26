@@ -440,8 +440,28 @@ pub async fn serve(cfg: Config) -> anyhow::Result<()>; // bind 127.0.0.1:NEXUS_P
   (location, sites, vouched accounts). Unset key / any error → fall through the engine chain
   silently (log at debug). Batch multiple questions against one state in a
   single call when possible.
+- **phone.rs** — a phone number on the open web. `queries(data)` — the
+  forms asked for, from the hub's facts (Local, Raw local, International);
+  `find_pages` — up to 8 distinct pages read; `published_in` — the page
+  counts only when its own text carries the number (with its country code or
+  trunk digit, or written the way people write it: a bare run of national
+  digits does not), the engine's own redirects (`/goto`, `/ck/a`, `/l/`) are
+  not pages. `on_the_web` (called by `hub::scan_and_ingest` for every phone
+  scan) files a publishing page as evidence (`web_page`, raw
+  `{source: "phone_web", state: "publishes"}`) and as a `website` entity
+  joined `mentions` → the number, stamps `data.web` and `web_searched_unix`,
+  and answers again from that stamp within `ZAI_WEBSEARCH_CACHE_H` hours.
+  Nothing is signed in to: no public page says whether a number is on
+  WhatsApp, Telegram or Signal (all three answer the same page for any
+  number — measured 2026-12-26). The hub's 45 search-engine links are filed
+  as evidence titled `search link: <site>` with `raw.kind = "search_link"`
+  (the workbench folds them); they are links, not findings.
 - **websearch.rs** — pure URL builders (no scraping): google/ddg/bing/news/
-  wikipedia/reddit/youtube + site: dorks per etype + username guesses. And
+  wikipedia/reddit/youtube + site: dorks per etype + username guesses. The
+  real search asks a busy provider again (see agent, above) and keeps each
+  answer for `ZAI_WEBSEARCH_CACHE_H` hours (default 24; 0 = never) — in
+  memory, and in `NEXUS_SEARCH_CACHE` (default `websearch-cache.json` beside
+  `NEXUS_DB`) between restarts; the file holds the queries asked. And
   the real search when `glm_api_key` is set: `POST {ZAI_WEBSEARCH_URL}` (Z.AI's
   search MCP over JSON-RPC: `initialize` → `notifications/initialized` →
   `tools/call web_search_prime {search_query, …}`, Bearer = the model key) →
@@ -565,9 +585,14 @@ pub async fn serve(cfg: Config) -> anyhow::Result<()>; // bind 127.0.0.1:NEXUS_P
   `read_page` a reserved example address or a word, `web_search` a query or
   a `domain` made of them. Each is a refusal: nothing is filed, no quota is
   spent, and the model is told why. A web search that has stopped answering
-  for good (HTTP 429, a quota or rate limit spent, a key refused) is not
-  called again in that run — the model is told once, in the view and in the
-  ledger, and the `agent` event records `web_search: "unavailable — …"`.
+  for good — a quota spent until a date (`1310 … will reset at …`), a key
+  refused — is not called again in that run: the model is told once, in the
+  view and in the ledger, and the `agent` event records
+  `web_search: "unavailable — …"`. A *rate limit* (`1302`, `-429`) is not
+  that: the search itself waits and asks again (twice, 6 s then 18 s), a
+  failed ask costs no budget, and only three misses in a row close the door.
+  (Until 2026-12-26 both were read alike, and one momentary `1302` at the
+  seed blindfolded the whole run.)
   Stops: the model says done · turn, time or action budget · two turns in a
   row that did nothing new (every action refused or already done — a real
   answer that came back empty is a finding) · three model failures in a row.
