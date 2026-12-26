@@ -45,6 +45,15 @@ pub struct ConnectorCfg {
     /// Web search — Z.AI's search MCP, on the same key as the model.
     #[serde(default)]
     pub websearch_url: String,
+    /// How long to wait before a busy search is asked again (milliseconds).
+    #[serde(default = "default_search_retry_ms")]
+    pub websearch_retry_ms: u64,
+    /// Hours an answer is kept and given again for the same query (0 = never).
+    #[serde(default = "default_search_cache_hours")]
+    pub websearch_cache_hours: u64,
+    /// Where kept answers live between restarts (None = in memory only).
+    #[serde(default)]
+    pub search_cache_path: Option<std::path::PathBuf>,
     /// A real browser for pages that answer only one (LinkedIn, Facebook):
     /// None = off; "auto" = a Chrome or Chromium found on this machine; else its path.
     #[serde(default)]
@@ -56,6 +65,14 @@ pub struct ConnectorCfg {
 
 fn default_true() -> bool {
     true
+}
+
+fn default_search_retry_ms() -> u64 {
+    6000
+}
+
+fn default_search_cache_hours() -> u64 {
+    24
 }
 
 impl ConnectorCfg {
@@ -94,6 +111,10 @@ impl ConnectorCfg {
             agent_model: env_opt("NEXUS_AGENT_MODEL").unwrap_or_default(),
             agent_effort: env_or("NEXUS_AGENT_EFFORT", "medium"),
             websearch_url: env_or("ZAI_WEBSEARCH_URL", "https://api.z.ai/api/mcp/web_search_prime/mcp"),
+            websearch_retry_ms: env_opt("ZAI_WEBSEARCH_RETRY_MS").and_then(|v| v.parse().ok()).unwrap_or(6000),
+            websearch_cache_hours: env_opt("ZAI_WEBSEARCH_CACHE_H").and_then(|v| v.parse().ok()).unwrap_or(24),
+            search_cache_path: env_path("NEXUS_SEARCH_CACHE")
+                .or_else(|| env_path("NEXUS_DB").map(|p| p.with_file_name("websearch-cache.json"))),
             browser: env_opt("NEXUS_BROWSER"),
             browser_networks: env_opt("NEXUS_BROWSER_NETWORKS")
                 .map(|v| v.split(',').map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect())
@@ -122,6 +143,9 @@ impl ConnectorCfg {
             "agent_effort": self.agent_effort,
             "glm_allow_local": self.glm_allow_local,
             "websearch_url": self.websearch_url,
+            "websearch_retry_ms": self.websearch_retry_ms,
+            "websearch_cache_hours": self.websearch_cache_hours,
+            "search_cache_path": self.search_cache_path,
             "browser": self.browser,
             "browser_networks": self.browser_networks,
             "hibp_api_key": self.hibp_api_key.is_some(),

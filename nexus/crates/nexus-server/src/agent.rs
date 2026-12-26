@@ -26,7 +26,7 @@ use crate::connectors::glm::{self, Usage};
 use crate::connectors::hub;
 use crate::connectors::identity;
 use crate::connectors::namesearch;
-use crate::connectors::websearch::{SearchResult, WebSearch};
+use crate::connectors::websearch::{self, SearchResult, WebSearch};
 use crate::connectors::website;
 use crate::connectors::IngestCounts;
 
@@ -52,6 +52,9 @@ const ACTIONS_PER_TURN: usize = 3;
 const GUESSED_HANDLES: usize = 6;
 /// Full sweeps the model may ask for in one investigation.
 const FULL_ASKS: u32 = 2;
+/// How long the seed may spend sweeping handles before the first turn. What
+/// it does not reach is left "not swept yet" for the model to choose from.
+const SEED_SWEEP_LIMIT: std::time::Duration = std::time::Duration::from_secs(360);
 /// Pages read by the browser: each is a visit, and LinkedIn lets a visitor in — not a crowd.
 const BROWSER_READS: u32 = 6;
 /// Photos of the subject's searched by the run itself.
@@ -316,7 +319,7 @@ fn normalise_query(query: &str, domain: Option<&str>) -> String {
 /// The visible text of a page: scripts, styles, comments and site chrome
 /// (navigation, header, footer, aside) dropped, tags replaced by spaces, a
 /// few entities decoded, whitespace collapsed.
-fn html_to_text(html: &str, max: usize) -> String {
+pub(crate) fn html_to_text(html: &str, max: usize) -> String {
     static DROP: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
     static TAG: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
     static WS: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
@@ -457,6 +460,8 @@ struct Ctx<'a> {
     /// why the web search stopped answering this run, once it has — the model
     /// is told, and no further call is made
     search_down: Option<String>,
+    /// searches in a row that did not answer — three close the door for the run
+    search_misses: u8,
     /// actions that came back with something: a search that ran, a page read,
     /// a sweep — not a refusal, not what the run already had
     productive: usize,
@@ -535,6 +540,7 @@ pub async fn run(
         stale: 0,
         failures: 0,
         search_down: None,
+        search_misses: 0,
         productive: 0,
     };
     let mut total = IngestCounts::default();
@@ -575,8 +581,10 @@ pub async fn run(
         for note in &notes {
             log(rec, "info", &format!("  {note}"));
         }
-        // a search provider that has stopped answering (a quota spent for the
-        // week, a rate limit) is told to the model once — not retried all run
+        // a search provider that has stopped answering for good (a quota
+        // spent until a date, a key refused) is told to the model once — not
+        // retried all run. A rate limit was asked again inside the name
+        // search and is not that.
         if let Some(why) = notes.iter().find(|n| n.contains("web search unavailable")) {
             ctx.search_down = Some(cut(why, 200));
             log(rec, "warn", "web search is unavailable this run — web_search will not be called again");
@@ -604,7 +612,8 @@ pub async fn run(
             .collect();
         if !pending.is_empty() {
             log(rec, "info", &format!("seed — where those {} handle(s) exist (the light pass)", pending.len()));
-            let (c, swept, _skipped) = tasks::sweep_handles(state, cfg, rec, &pending, false).await;
+            let (c, swept, _skipped) =
+                tasks::sweep_handles(state, cfg, rec, &pending, false, Some(std::time::Instant::now() + SEED_SWEEP_LIMIT)).await;
             total.merge(&c);
             log(rec, "info", &format!("  {swept} handle(s) swept, {} profile(s) found", c.entities));
             ctx.ledger.push_front(format!(
@@ -1005,17 +1014,24 @@ async fn tool_web_search(ctx: &mut Ctx<'_>, args: &Value) -> ToolOut {
     let results = match search.search(&ctx.state.http, &query, domain.as_deref()).await {
         Ok(r) => r,
         Err(e) => {
-            // a provider that has stopped answering for good (a quota spent,
-            // a rate limit, a key refused) is not asked again this run: the
-            // model is told, once; a line that merely dropped is not that
-            let lower = e.to_lowercase();
-            if ["429", "limit", "quota", "exhaust", "401", "403"].iter().any(|k| lower.contains(k)) {
+            // A momentary rate limit was already asked again inside the
+            // search; a failed ask spent no budget. A provider that has
+            // stopped answering for good — a quota spent until a date, a key
+            // refused — or three misses in a row, is not asked again this
+            // run: the model is told, once.
+            ctx.searches = ctx.searches.saturating_sub(1);
+            ctx.search_misses = ctx.search_misses.saturating_add(1);
+            let why = websearch::classify(&e);
+            if why == websearch::Failure::Down || ctx.search_misses >= 3 {
                 ctx.search_down = Some(cut(&e, 200));
-                return ToolOut::failed(format!("web search is unavailable: {e} — it will not be called again in this investigation"));
+                return ToolOut::failed(format!(
+                    "web search is unavailable for the rest of this investigation: {e} — it will not be called again; use the other tools, or finish"
+                ));
             }
-            return ToolOut::failed(format!("web search: {e}"));
+            return ToolOut::failed(format!("web search did not answer: {e}"));
         }
     };
+    ctx.search_misses = 0;
 
     // each result is graded "about the subject?" by Jev — a calibrated yes/no,
     // when the instance has a key for it; ungraded otherwise
@@ -1468,12 +1484,18 @@ async fn tool_sweep_handle(ctx: &mut Ctx<'_>, args: &Value) -> ToolOut {
     // a handle nobody had vouched for got the light pass (one tool, seconds);
     // once identity vouches for it, the full site list is worth the minutes
     let swept_before = tasks::already_swept(&ctx.state.store, &h);
-    let deep_due = swept_before && light_pass(&h) && tasks::vouched(&h);
-    // the model may ask for the full site list on a reason of its own — twice
-    // at most in one investigation, and never twice for one handle
-    let asked_full = swept_before && light_pass(&h) && args.get("full").and_then(Value::as_bool) == Some(true);
+    let quick_only = swept_before && light_pass(&h);
+    let deep_due = quick_only && tasks::vouched(&h);
+    // To ask again for a handle that had only the quick pass is to ask for the
+    // full site list, said with or without `full: true` — twice at most in
+    // one investigation, and never twice for one handle. (Until 2026-12-26
+    // only the flag counted: a model that left it out was refused, asked
+    // again as before, and the run ended on two such turns.)
+    let asked_full = quick_only && !deep_due;
     if asked_full && ctx.full_asks >= FULL_ASKS {
-        return ToolOut::refused(format!("{FULL_ASKS} full sweep(s) have been asked for already — act on what is on file"));
+        return ToolOut::refused(format!(
+            "{FULL_ASKS} full sweep(s) have been asked for already — act on what is on file: enrich_profile on a profile, web_search, or finish"
+        ));
     }
     if swept_before && !deep_due && !asked_full {
         let g = match load(ctx.state, &ctx.rec.case_id) {
@@ -1482,8 +1504,10 @@ async fn tool_sweep_handle(ctx: &mut Ctx<'_>, args: &Value) -> ToolOut {
         };
         let n = identity::profiles_of(&g, &h.id).len();
         return ToolOut::known(
-            format!("swept earlier — {n} profile(s) on file"),
-            json!({"handle": h.label, "swept_before": true, "profiles": n}),
+            format!(
+                "swept in full earlier — {n} profile(s) on file; sweeping again would list the same pages. To go further: enrich_profile on one of its profiles, web_search, or finish"
+            ),
+            json!({"handle": h.label, "swept_before": true, "full_list": true, "profiles": n}),
         );
     }
     let (counts, swept, full_list) = if asked_full {
@@ -1497,7 +1521,7 @@ async fn tool_sweep_handle(ctx: &mut Ctx<'_>, args: &Value) -> ToolOut {
             Err(e) => return ToolOut::failed(format!("{handle}: full sweep failed ({e})")),
         }
     } else {
-        let (counts, swept, _skipped) = tasks::sweep_handles(ctx.state, ctx.cfg, ctx.rec, std::slice::from_ref(&h), deep_due).await;
+        let (counts, swept, _skipped) = tasks::sweep_handles(ctx.state, ctx.cfg, ctx.rec, std::slice::from_ref(&h), deep_due, None).await;
         (counts, swept, deep_due)
     };
     let (found, filtered) = (counts.entities, counts.filtered);
@@ -1529,7 +1553,7 @@ async fn tool_enrich_profile(ctx: &mut Ctx<'_>, args: &Value) -> ToolOut {
     let mut counts = IngestCounts::default();
     let mut pre = String::new();
     if !tasks::already_swept(&ctx.state.store, &h) {
-        let (c, _swept, _skipped) = tasks::sweep_handles(ctx.state, ctx.cfg, ctx.rec, std::slice::from_ref(&h), false).await;
+        let (c, _swept, _skipped) = tasks::sweep_handles(ctx.state, ctx.cfg, ctx.rec, std::slice::from_ref(&h), false, None).await;
         counts.merge(&c);
         pre = format!("swept first, {} profile(s); ", c.entities);
     }
@@ -1580,7 +1604,7 @@ async fn tool_pivot_sites(ctx: &mut Ctx<'_>) -> ToolOut {
     let mut counts = IngestCounts::default();
     let labels: Vec<String> = fresh.iter().map(|h| h.label.clone()).collect();
     if !fresh.is_empty() {
-        let (c, _swept, _skipped) = tasks::sweep_handles(ctx.state, ctx.cfg, ctx.rec, &fresh, false).await;
+        let (c, _swept, _skipped) = tasks::sweep_handles(ctx.state, ctx.cfg, ctx.rec, &fresh, false, None).await;
         counts.merge(&c);
         tasks::enrich_and_link(ctx.state, ctx.rec, &fresh).await;
     }
@@ -1751,9 +1775,9 @@ fn state_view(store: &Store, ctx: &Ctx<'_>, g: &Graph) -> String {
             String::from("not swept yet")
         } else if light_pass(h) {
             if tasks::vouched(h) {
-                format!("{n} profile(s) from a light pass — sweep_handle again for the full site list")
+                format!("{n} profile(s) from the quick pass — sweep_handle again for the full site list")
             } else {
-                format!("{n} profile(s) from a light pass — full: true on sweep_handle gives the full site list, when you have a reason")
+                format!("{n} profile(s) from the quick pass only — sweep_handle again (with full: true) searches the full site list, which takes minutes: for a handle that matters")
             }
         } else {
             format!("{n} profile(s), full site list")

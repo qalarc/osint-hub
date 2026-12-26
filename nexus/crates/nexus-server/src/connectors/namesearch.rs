@@ -165,7 +165,14 @@ async fn web(
                 notes.push(format!("web search: {n} profile result(s)"));
                 return;
             }
-            Err(e) => notes.push(format!("web search unavailable: {e} — falling back to brave")),
+            // "unavailable" is said only when the provider is spent for good
+            // (a quota that resets at a date, a refused key): the LLM-led run
+            // reads that word and stops asking. A rate limit was already asked
+            // again inside the search and is reported as what it is.
+            Err(e) if super::websearch::classify(&e) == super::websearch::Failure::Down => {
+                notes.push(format!("web search unavailable: {e} — falling back to brave"))
+            }
+            Err(e) => notes.push(format!("web search did not answer: {e} — falling back to brave")),
         }
     }
     match brave(http, name, out).await {

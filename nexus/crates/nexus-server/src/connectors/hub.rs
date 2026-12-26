@@ -616,6 +616,36 @@ pub async fn scan_and_ingest(
     }
 
     let out = ingest_job(store, case_id, target, &job, &flags, &mut log);
+    // The open web. A number's facts say what it is; only a search says
+    // whether anybody publishes it — and only reading the pages says which
+    // results are about this number at all.
+    let out = match out {
+        Ok((summary, counts)) if kind == "phone" => {
+            let web = match subject_entity(store, case_id, target, "phone", value) {
+                Ok(subject) => match store.get_entity(&subject.id) {
+                    Ok(Some(fresh)) => super::phone::on_the_web(http, cfg, store, case_id, &fresh).await,
+                    _ => Ok(super::phone::Outcome::Recent),
+                },
+                Err(e) => Err(e),
+            };
+            match web {
+                Ok(outcome) => {
+                    if let Some(line) = outcome.line() {
+                        log(line);
+                    }
+                    Ok(match outcome {
+                        super::phone::Outcome::Searched(line) => (format!("{summary} · {line}"), counts),
+                        _ => (summary, counts),
+                    })
+                }
+                Err(e) => {
+                    log(&format!("open web: {e}"));
+                    Ok((summary, counts))
+                }
+            }
+        }
+        other => other,
+    };
     // which pass swept a handle is worth keeping: a light pass (nobody had
     // vouched for it yet) is worth the full site list once somebody does
     if kind == "username" {
@@ -1031,11 +1061,14 @@ fn ingest_phone(
     for r in results {
         for (key, val) in &r.info {
             if val.starts_with("http") {
+                // one Google search per site to try by hand. They are links,
+                // not findings: titled for the site they search, and marked
+                // so the workbench folds them away from the evidence
                 if add_evidence_once(
                     store, case_id, &phone.id, "tool_result",
-                    &format!("{}: {}", r.tool, key), Some(val), "search pivot",
-                    json!({"tool": r.tool, "job": job.id}),
-                    0.6,
+                    &format!("search link: {}", search_link_label(val)), Some(val), "a search-engine page to try by hand",
+                    json!({"tool": r.tool, "job": job.id, "kind": "search_link"}),
+                    0.2,
                 )? {
                     counts.evidence += 1;
                     pivots += 1;
@@ -1115,6 +1148,48 @@ fn phone_carrier(store: &Store, phone_id: &str) -> Option<String> {
         })
 }
 
+/// What a search link searches, for its title: `site:x.com "…"` → `x.com`;
+/// any other query → its first words.
+fn search_link_label(url: &str) -> String {
+    let q = url.split("q=").nth(1).and_then(|rest| rest.split('&').next()).unwrap_or("");
+    let decoded = percent_decode(q);
+    let first = decoded.split_whitespace().next().unwrap_or("").trim_matches('"');
+    // `site:x.com "…"` searches one site; the other dorks search by file type or title
+    let documents = first.starts_with("ext:") || first.starts_with("(ext:");
+    let label = if documents {
+        "documents (doc, pdf…)".to_string()
+    } else if first.starts_with("intitle:") {
+        "pages titled with the number".to_string()
+    } else if first.starts_with("intext:") {
+        // `intext:"…" site:x.com` names its site second
+        decoded.split_whitespace().find_map(|w| w.strip_prefix("site:")).unwrap_or("pages naming the number").to_string()
+    } else {
+        first.strip_prefix("site:").unwrap_or(first).to_string()
+    };
+    if label.is_empty() { "the web".to_string() } else { label.chars().take(48).collect() }
+}
+
+
+/// `%XX` and `+` — enough to read a search query.
+fn percent_decode(s: &str) -> String {
+    let b = s.as_bytes();
+    let mut out = Vec::with_capacity(b.len());
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] == b'%' && i + 2 < b.len() {
+            let hex = |c: u8| (c as char).to_digit(16).map(|d| d as u8);
+            if let (Some(h), Some(l)) = (hex(b[i + 1]), hex(b[i + 2])) {
+                out.push(h * 16 + l);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(if b[i] == b'+' { b' ' } else { b[i] });
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
 fn ingest_image(
     store: &Store,
     case_id: &str,
@@ -1173,4 +1248,18 @@ fn ingest_image(
         (1, listed) => format!("1 page carries this photo ({listed} listed)"),
         (n, listed) => format!("{n} pages carry this photo ({listed} listed)"),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_search_link_is_titled_for_what_it_searches() {
+        let label = |q: &str| search_link_label(&format!("https://www.google.com/search?q={q}"));
+        assert_eq!(label("site%3Areceive-sms.com+intext%3A%2261400000001%22"), "receive-sms.com");
+        assert_eq!(label("%28ext%3Adoc+%7C+ext%3Apdf%29+%2261400000001%22"), "documents (doc, pdf…)");
+        assert_eq!(label("intitle%3A%22Phone+number%22+%2261400000001%22"), "pages titled with the number");
+        assert_eq!(label("intext%3A%2261400000001%22+site%3Alinkedin.com"), "linkedin.com");
+    }
 }

@@ -46,6 +46,14 @@ send nothing anywhere. What a profile states about its owner is kept in the
 case; the address of the profile's picture is kept too, and — once the
 profile is shown to be the subject's — goes to the reverse-image search, as
 any photo on file does.
+A phone number on file is also **searched for on the open web**, in the
+forms it is written; the pages the search lists are then fetched and read to
+see whether they carry the number — a search lists pages about other numbers,
+and only the page itself settles it. Nothing is signed in to, and no public
+page says whether a number is registered with a messaging app. Search answers
+are kept for a day beside the cases (in a file next to the database, which
+then holds the queries asked), so the same question is not asked — or sent —
+twice; set `ZAI_WEBSEARCH_CACHE_H=0` to keep none.
 Where a calibrated-decision key (Jev, TypeSafe AI) is
 configured, each search result's title and summary are sent to it for one
 yes/no — is this about the subject? — with a line of context already on file

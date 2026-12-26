@@ -16,6 +16,7 @@ pub mod laya;
 pub mod namesearch;
 pub mod openplanter;
 pub mod person;
+pub mod phone;
 pub mod website;
 pub mod websearch;
 
