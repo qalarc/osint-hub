@@ -1032,6 +1032,125 @@ fn user_message(request: &Value) -> &str {
     request["messages"][1]["content"].as_str().unwrap()
 }
 
+/// A listener that answers every request with 200 and counts them.
+async fn spawn_counting_service() -> (String, Arc<std::sync::atomic::AtomicUsize>) {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let hits = Arc::new(AtomicUsize::new(0));
+    let counter = hits.clone();
+    tokio::spawn(async move {
+        loop {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 1024];
+            let _ = sock.read(&mut buf).await;
+            counter.fetch_add(1, Ordering::SeqCst);
+            let _ = sock.write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 2\r\nconnection: close\r\n\r\nok").await;
+        }
+    });
+    (url, hits)
+}
+
+/// A listener that accepts and never answers — a cold connector, a model
+/// still loading.
+async fn spawn_cold_service() -> String {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move {
+        loop {
+            let (sock, _) = listener.accept().await.unwrap();
+            tokio::spawn(async move { std::future::pending::<()>().await; drop(sock) });
+        }
+    });
+    url
+}
+
+/// Seen live on 2026-12-27: after a quiet period the public workbench's first
+/// page waited 8 s on /api/health — one probe (a local model loading after a
+/// reboot) held the other five — and the boot waited on all of them before any
+/// case showed.
+#[tokio::test]
+async fn t46_health_keeps_each_connectors_state_and_waits_for_none_of_them_long() {
+    use std::sync::atomic::Ordering;
+    let dir = tempdir();
+    let (hub, hits) = spawn_counting_service().await;
+    let cold = spawn_cold_service().await;
+    let mut cfg = test_config(&dir);
+    cfg.connectors.hub_url = hub;
+    cfg.connectors.archon_url = cold; // its probe gives up on its own after 3 s
+    let base = spawn_app(cfg).await;
+
+    // the request that starts the probes waits for them — but not past 2 s
+    let began = std::time::Instant::now();
+    let h = api(&base, "GET", "/api/health", None).await;
+    let waited = began.elapsed();
+    assert_eq!(h["_status"], 200, "{h}");
+    assert_eq!(h["connectors"]["hub"], "up", "{h}");
+    assert_eq!(h["connectors"]["archon"], "checking", "the cold one is still being asked: {h}");
+    assert_eq!(h["probing"], true, "{h}");
+    assert!(waited < std::time::Duration::from_millis(2900), "waited {waited:?}");
+
+    // while its answer is fresh, the hub is not asked again
+    for _ in 0..5 {
+        let h = api(&base, "GET", "/api/health", None).await;
+        assert_eq!(h["connectors"]["hub"], "up");
+    }
+    assert_eq!(hits.load(Ordering::SeqCst), 1, "asked once");
+
+    // a request that finds a probe already running does not wait for it
+    let began = std::time::Instant::now();
+    let h = api(&base, "GET", "/api/health", None).await;
+    assert!(began.elapsed() < std::time::Duration::from_millis(900), "waited {:?}", began.elapsed());
+    assert_eq!(h["connectors"]["archon"], "checking");
+
+    // the cold one gives up after its own timeout: said so — nothing waited for it
+    tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
+    let h = api(&base, "GET", "/api/health", None).await;
+    assert_eq!(h["connectors"]["archon"], "down", "{h}");
+    assert_eq!(h["probing"], false, "{h}");
+    assert_eq!(hits.load(Ordering::SeqCst), 1, "still fresh: the hub was left alone");
+
+    // the rail's refresh asks every connector again; while they answer, the last
+    // states stay on show
+    let h = api(&base, "GET", "/api/health?fresh=1", None).await;
+    assert_eq!(h["probing"], true, "asked again: {h}");
+    assert_eq!(h["connectors"]["archon"], "down", "the last state stays on show while it is asked: {h}");
+    assert_eq!(hits.load(Ordering::SeqCst), 2, "the hub too");
+    assert_eq!(h["connectors"]["hub"], "up");
+}
+
+/// A listener that answers 401 to everything — a service refusing a key.
+async fn spawn_refusing_service() -> String {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move {
+        loop {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 4096];
+            let _ = tokio::time::timeout(std::time::Duration::from_millis(200), sock.read(&mut buf)).await;
+            let _ = sock.write_all(b"HTTP/1.1 401 Unauthorized\r\ncontent-type: application/json\r\ncontent-length: 40\r\nconnection: close\r\n\r\n{\"detail\":{\"error_type\":\"authentication\"}}").await;
+        }
+    });
+    url
+}
+
+/// Seen live on 2026-12-27: the public sandbox's unit carried a stand-in for
+/// the Jev key; the light read "down" for days and sent nobody to the key.
+#[tokio::test]
+async fn t47_a_refused_key_is_said_to_be_one() {
+    let dir = tempdir();
+    let refusing = spawn_refusing_service().await;
+    let mut cfg = test_config(&dir);
+    cfg.connectors.jev_url = refusing;
+    cfg.connectors.jev_api_key = Some("a-key-the-server-refuses".into());
+    let base = spawn_app(cfg).await;
+    let h = api(&base, "GET", "/api/health", None).await;
+    assert_eq!(h["connectors"]["jev"], "refused", "{h}");
+    assert_eq!(h["connectors"]["llm"], "unset");
+}
+
 /// A case with one person, nothing else on file.
 /// Seen live on 2026-12-26: nine handles swept inside an investigation, and
 /// the Coverage tab reading "0% · 50 platforms unchecked — run more scans",

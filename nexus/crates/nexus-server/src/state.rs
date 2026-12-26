@@ -78,6 +78,14 @@ fn ensure_parent_dir(p: &std::path::Path) {
 
 /// Build the full application state (store, bus, http client, task workers).
 pub async fn init_state(cfg: Config) -> Arc<AppState> {
+    let mut cfg = cfg;
+    // kept search answers live beside the database. They were tied to the
+    // NEXUS_DB variable, which the operator instance does not set — so the one
+    // instance that searches kept its answers in memory only, and lost them at
+    // every restart.
+    if cfg.connectors.search_cache_path.is_none() && cfg.db_path != std::path::Path::new(":memory:") {
+        cfg.connectors.search_cache_path = Some(cfg.db_path.with_file_name("websearch-cache.json"));
+    }
     ensure_parent_dir(&cfg.db_path);
     ensure_parent_dir(&cfg.connectors.workspaces);
     let store = if cfg.db_path == std::path::Path::new(":memory:") {

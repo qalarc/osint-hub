@@ -859,9 +859,12 @@ function main(): void {
   // ----------------------------------------------------------------- boot
   async function boot(): Promise<void> {
     window.setInterval(() => void consolePane.refresh(), 15000);
-    try {
-      await rail.refreshHealth();
-    } catch { /* rendered as down */ }
+    // The connector lights must not hold the case back. Until 2026-12-27 the
+    // boot waited on /api/health, and after a quiet period that waited on the
+    // slowest connector — 8 s on the public workbench: an empty screen for a
+    // visitor holding a case link. The lights are asked for first and arrive
+    // when they arrive (what they allow is re-read on arrival).
+    void rail.refreshHealth();
     void stats.probe(); // tab stoplight truth without opening the tab
     try {
       await rail.refreshCases();
@@ -874,6 +877,10 @@ function main(): void {
       toast(e instanceof ApiError ? e.message : String(e), 'warn');
     }
     void consolePane.refresh();
+    // a connector that was cold at boot reads "checking" or "down" on the first
+    // ask (a local model loading after a restart). The server keeps a state for
+    // ten seconds, so one more look lets a warmed-up one correct its light.
+    window.setTimeout(() => void rail.refreshHealth(), 15_000);
   }
 
   void boot();

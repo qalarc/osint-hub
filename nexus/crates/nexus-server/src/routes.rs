@@ -61,28 +61,28 @@ fn md_response(markdown: String) -> Response {
 
 // ──────────────────────────────────────────────────────────────── health ──
 
-async fn health(State(state): State<Arc<AppState>>) -> Json<Value> {
+/// `GET /api/health` — the connector lights. `?fresh=1` asks every connector
+/// again (the rail's own refresh button). The states are kept, not re-asked on
+/// every request: see [`crate::health`].
+async fn health(
+    Query(q): Query<HashMap<String, String>>,
+    State(state): State<Arc<AppState>>,
+) -> Json<Value> {
     let cfg = state.connectors();
-    // probe all connectors concurrently — sequential probes make /api/health
-    // take 10-20s when several connectors are down
-    let (hub, flowsint, openplanter, archon, laya, jev) = tokio::join!(
-        crate::connectors::hub::health(&state.http, &cfg),
-        crate::connectors::flowsint::health(&state.http, &cfg),
-        crate::connectors::openplanter::health(&state.http, &cfg),
-        crate::connectors::archon::health(&state.http, &cfg),
-        crate::connectors::laya::health(&state.http, &cfg),
-        crate::connectors::jev::health(&state.http, &cfg),
-    );
+    let fresh = q.get("fresh").is_some_and(|v| v == "1" || v == "true");
+    let mut learnt = crate::health::snapshot(&state.http, &cfg, fresh).await;
     // the model is not probed: a key is what decides whether it can be used
     let llm = if crate::connectors::glm::key_present(&cfg) { "up" } else { "unset" };
+    if let Some(connectors) = learnt.get_mut("connectors").and_then(Value::as_object_mut) {
+        connectors.insert("llm".into(), json!(llm));
+        connectors.insert("browser".into(), json!(crate::connectors::browser::BrowserCfg::from(&cfg).state()));
+    }
     Json(json!({
         "ok": true,
         "version": env!("CARGO_PKG_VERSION"),
-        "connectors": {
-            "hub": hub, "flowsint": flowsint, "openplanter": openplanter,
-            "archon": archon, "laya": laya, "jev": jev, "llm": llm,
-            "browser": crate::connectors::browser::BrowserCfg::from(&cfg).state(),
-        }
+        "connectors": learnt["connectors"].clone(),
+        "probing": learnt["probing"].clone(),
+        "probed_seconds_ago": learnt["probed_seconds_ago"].clone(),
     }))
 }
 

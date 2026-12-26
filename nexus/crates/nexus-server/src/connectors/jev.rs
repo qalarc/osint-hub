@@ -18,6 +18,10 @@ pub async fn health(http: &reqwest::Client, cfg: &ConnectorCfg) -> &'static str 
     }
     match noul(http, cfg, "ping", "This state is non-empty").await {
         Ok(_) => "up",
+        // the server answered and would not have the key: asking again changes
+        // nothing, and "down" sends people looking for an outage (seen live:
+        // a unit carrying a 19-character stand-in for a key, 2026-12-27)
+        Err(e) if e.starts_with("jev HTTP 401") || e.starts_with("jev HTTP 403") => "refused",
         Err(_) => "down",
     }
 }

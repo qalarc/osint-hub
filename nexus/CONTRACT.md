@@ -193,7 +193,7 @@ specified. Long ops → tasks. Global SSE bus at `GET /api/events` emits JSON
 lines: `{"type":"case_updated|task_update|entity_added","case_id":...,...}`.
 
 ### Cases / graph
-- `GET  /api/health` → `{"ok":true,"version":"0.1.0","connectors":{"hub":"up","flowsint":"unset","openplanter":"down","archon":"up","laya":"unset","browser":"unset"}}`
+- `GET  /api/health` → `{"ok":true,"version":"0.1.0","connectors":{"hub":"up","flowsint":"unset","openplanter":"down","archon":"up","laya":"checking","jev":"refused","llm":"unset","browser":"unset"},"probing":true,"probed_seconds_ago":null}` — a state is `up | down | unset | refused | checking`. Each state is learnt by asking the connector (for Laya a real inference) and then kept: nothing is asked again inside 10 s, after that the kept state is given and the connector is asked in the background (`probing: true` says a fresher answer is coming). The request that starts the probes waits at most 2 s; what has not answered by then reads `checking`. `?fresh=1` asks all six again. `refused` = the service answered and would not have this instance's key. `llm` is not probed (`up` = a key is configured), `browser` is the reader's mode.
 - `GET  /api/cases` → `{"cases":[Case...]}`
 - `POST /api/cases` `{name, notes?, tags?}` → 201 `{"case":Case}`
 - `GET  /api/cases/{id}` → `{"case":Case,"stats":{"entities":N,"relations":N,"evidence":N,"tasks":N}}`
