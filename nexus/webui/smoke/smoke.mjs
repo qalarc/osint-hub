@@ -557,6 +557,10 @@ async function run() {
     !!oldRow && oldRow.room >= 90 && /^(19|20) Sep$/.test(oldRow.when) && /^\d{4}-\d{2}-\d{2} \d{2}:\d{2}$/.test(oldRow.tip),
     JSON.stringify(oldRow));
 
+  const topName = await evaljs(`(() => { const n = document.querySelector('.case-name-top'); return { shown: n.clientWidth, need: n.scrollWidth, text: n.textContent }; })()`);
+  check('top bar: the active case’s name is whole at 1440 wide',
+    topName.shown >= topName.need && topName.text.includes('Smoke Case'), JSON.stringify(topName));
+
   // ---------------------------------------------------------------- done
   check('no uncaught page exceptions during suite', pageErrors.length === 0, pageErrors.join(' | ').slice(-300));
 }

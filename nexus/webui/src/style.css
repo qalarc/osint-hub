@@ -138,6 +138,7 @@ body::after {
 .case-name-top {
   font-size: 12px;
   color: var(--text-bright);
+  min-width: 96px;
   max-width: 300px;
   overflow: hidden;
   text-overflow: ellipsis;
@@ -958,6 +959,14 @@ a.ev-title:hover { text-decoration: underline; }
 /* ------------------------------------------------------------- responsive */
 .only-narrow { display: none; }
 
+/* the active case's name matters more than the wordmark's subtitle. Between
+   1100 and 1520 px the bar is exactly full, and the name — the one thing in
+   it that changes — was cut to a few letters (measured: 10 px wide at 1280)
+   while the subtitle held 200. */
+@media (max-width: 1520px) {
+  .brand-sub { display: none; }
+}
+
 @media (max-width: 1100px) {
   .only-narrow { display: inline-block; }
 
@@ -985,7 +994,6 @@ a.ev-title:hover { text-decoration: underline; }
   body.show-right .rail-right { transform: translateX(0); }
   .rail-right { width: min(360px, 88vw) !important; }
 
-  .brand-sub { display: none; }
   .topbar-case { flex: 1; }
   .case-name-top { border-left: none; padding-left: 0; }
   .tabs { margin-left: 0; }
