@@ -36,6 +36,15 @@ function barGlyph(frac: number): string {
 
 export type StatsStatus = 'ok' | 'locked' | 'off';
 
+/** What a refused stats call means. 401: a token is wanted — locked. 400: the
+ * instance has no operator token configured and keeps no statistics — off, not
+ * broken (until 2026-12-26 both read as "set the token", a dead end there). */
+function statusOf(reason: unknown): StatsStatus {
+  if (!(reason instanceof ApiError)) return 'off';
+  if (reason.status === 401) return 'locked';
+  return 'off';
+}
+
 export class StatsPane {
   readonly el: HTMLElement;
   private bodyEl: HTMLElement;
@@ -52,7 +61,7 @@ export class StatsPane {
     this.el = h('section', { class: 'pane', id: 'pane-stats', hidden: true },
       h('header', { class: 'pane-head' },
         h('span', { class: 'panel-label' }, 'stats'),
-        h('span', { class: 'muted small' }, 'instance usage · aggregates public · feed token-gated'),
+        h('span', { class: 'muted small' }, 'instance usage · shown to whoever holds the operator token'),
         h('span', { class: 'flex-spacer' }),
         refreshBtn,
       ),
@@ -69,8 +78,7 @@ export class StatsPane {
     const recRes = await Promise.allSettled([api.statsRecent()]);
     if (recRes[0].status === 'fulfilled') this.report('ok');
     else {
-      const e = recRes[0].reason;
-      this.report(e instanceof ApiError && (e.status === 401 || e.status === 400) ? 'locked' : 'off');
+      this.report(statusOf(recRes[0].reason));
     }
   }
 
@@ -97,21 +105,24 @@ export class StatsPane {
     ]);
     if (gen !== this.gen) return; // a newer refresh superseded us
 
-    // tab stoplight truth: green = token works, red = 401/400, gray = other
+    // tab stoplight truth: green = token works, red = token missing or wrong,
+    // gray = this instance keeps no statistics (no operator token configured)
     if (recRes.status === 'fulfilled') this.report('ok');
-    else {
-      const e = recRes.reason;
-      this.report(e instanceof ApiError && (e.status === 401 || e.status === 400) ? 'locked' : 'off');
-    }
+    else this.report(statusOf(recRes.reason));
 
     if (sumRes.status === 'rejected') {
       const e = sumRes.reason;
-      const locked = e instanceof ApiError && (e.status === 401 || e.status === 400);
+      const status = statusOf(e);
       clear(this.bodyEl);
-      this.bodyEl.append(locked
+      this.bodyEl.append(status === 'locked'
         ? emptyState(
             'operator statistics',
             'usage stats are private to the operator. Set this instance API token in Settings to view them.',
+          )
+        : status === 'off'
+        ? emptyState(
+            'statistics are off on this instance',
+            'it has no operator token configured, so it keeps no usage statistics. An instance with one shows them to whoever holds it.',
           )
         : emptyState('stats unavailable', e instanceof Error ? e.message : String(e)));
       return;
