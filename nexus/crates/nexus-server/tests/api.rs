@@ -1033,6 +1033,36 @@ fn user_message(request: &Value) -> &str {
 }
 
 /// A case with one person, nothing else on file.
+/// Seen live on 2026-12-26: nine handles swept inside an investigation, and
+/// the Coverage tab reading "0% · 50 platforms unchecked — run more scans",
+/// because only a standalone hub_scan task counted as a sweep.
+#[tokio::test]
+async fn t45_coverage_counts_the_sweeps_an_investigation_made() {
+    let dir = tempdir();
+    let base = spawn_app(test_config(&dir)).await;
+    let case = api(&base, "POST", "/api/cases", Some(json!({"name": "coverage in an investigation"}))).await;
+    let id = case["case"]["id"].as_str().unwrap().to_string();
+    let p = api(&base, "POST", &format!("/api/cases/{id}/entities"), Some(json!({"etype": "person", "label": "Alexei Brown"}))).await;
+    let pid = p["entity"]["id"].as_str().unwrap().to_string();
+    let e = api(&base, "POST", &format!("/api/cases/{id}/entities"), Some(json!({"etype": "username", "label": "qalarc", "data": {"swept_at": "2026-12-26T10:00:00Z"}}))).await;
+    let hid = e["entity"]["id"].as_str().unwrap().to_string();
+    api(&base, "POST", "/api/relations", Some(json!({"case_id": id, "src": pid, "dst": hid, "rel": "uses"}))).await;
+
+    // the handle, and the person behind it: no task of its own, the hub's stamp on the handle
+    for who in [&hid, &pid] {
+        let cov = api(&base, "GET", &format!("/api/cases/{id}/coverage/{who}"), None).await;
+        assert_eq!(cov["_status"], 200, "{cov}");
+        let gh = cov["platforms"].as_array().unwrap().iter().find(|x| x["platform"] == "GitHub").expect("GitHub in checklist");
+        assert_eq!(gh["checked"], true, "{who}: {gh}");
+        assert!(cov["coverage_pct"].as_u64().unwrap() > 80, "{who}: {}", cov["coverage_pct"]);
+    }
+    // a handle nobody swept checks nothing
+    let u = api(&base, "POST", &format!("/api/cases/{id}/entities"), Some(json!({"etype": "username", "label": "unswept"}))).await;
+    let uid = u["entity"]["id"].as_str().unwrap().to_string();
+    let cov = api(&base, "GET", &format!("/api/cases/{id}/coverage/{uid}"), None).await;
+    assert_eq!(cov["coverage_pct"], 0, "{cov}");
+}
+
 async fn person_case(base: &str) -> (String, String) {
     let case = api(base, "POST", "/api/cases", Some(json!({"name": "llm led"}))).await;
     let id = case["case"]["id"].as_str().unwrap().to_string();

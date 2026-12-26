@@ -103,6 +103,16 @@ pub fn coverage_for(
     // evidence URLs in scope: on the entity itself, or on nodes linked from it
     let g = nexus_core::load_graph(store, case_id).map_err(|e| e.to_string())?;
     let mut urls: Vec<(String, String, f64, bool)> = Vec::new(); // (url, label, conf, noisy)
+    // Handles swept by the hub in scope. A sweep made inside an investigation
+    // is no task of its own — the hub stamps the handle (`swept_at`) — and
+    // until 2026-12-26 only a standalone `hub_scan` task counted here, so the
+    // matrix read 0% "run more scans" after every investigation's sweeps.
+    let mut swept_in_scope = 0usize;
+    let mut note_sweep = |node: &nexus_core::Entity| {
+        if node.etype.as_str() == "username" && crate::tasks::already_swept(store, node) {
+            swept_in_scope += 1;
+        }
+    };
     let mut collect = |node: &nexus_core::Entity| {
         if let Some(u) = node.data.get("url").and_then(|u| u.as_str()) {
             urls.push((
@@ -115,11 +125,13 @@ pub fn coverage_for(
     };
     if let Some(me) = g.nodes.iter().find(|n| n.id == entity_id) {
         collect(me);
+        note_sweep(me);
     }
     for edge in &g.edges {
         if edge.src == entity_id {
             if let Some(n) = g.nodes.iter().find(|n| n.id == edge.dst) {
                 collect(n);
+                note_sweep(n);
                 // one more hop (candidate → its hits)
                 for e2 in &g.edges {
                     if e2.src == n.id {
@@ -139,7 +151,7 @@ pub fn coverage_for(
             tools_run.push(kind.clone());
         }
     }
-    let hub_ran = tools_run.iter().any(|k| k == "hub_scan");
+    let hub_ran = tools_run.iter().any(|k| k == "hub_scan") || swept_in_scope > 0;
     let swept = tools_run.iter().any(|k| k == "person_sweep")
         || g.edges.iter().any(|e| {
             e.src == entity_id
